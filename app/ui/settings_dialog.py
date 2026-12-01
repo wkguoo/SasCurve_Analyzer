@@ -174,5 +174,11 @@ class SettingsDialog(QDialog):
         for key, value in asdict(settings).items():
             display_value = ('是' if value else '否') if isinstance(value, bool) else value
             lines.append(f"- {labels.get(key, key)}：{display_value}")
+        try:
+            from app.core.compute import format_hardware_banner
+
+            lines.extend(["", f"计算加速硬件：{format_hardware_banner()}"])
+        except Exception:
+            pass
         lines.extend(["", format_model_catalog_summary()])
         self.current_settings_view.setPlainText("\n".join(lines))

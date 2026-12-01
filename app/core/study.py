@@ -61,6 +61,10 @@ def _analysis_config(values: dict[str, Any], sample_id: str) -> AutoBatchConfig:
         raise ValueError(f"Unknown analysis settings: {sorted(unknown)}")
     defaults = AutoBatchConfig(batch_id=sample_id)
     for name, value in values.items():
+        if name == "workers":
+            if isinstance(value, bool) or not isinstance(value, (int, str)):
+                raise ValueError("workers must be 'auto' or a positive integer")
+            continue
         default = getattr(defaults, name)
         if isinstance(default, bool) and not isinstance(value, bool):
             raise ValueError(f"{name} must be boolean")
@@ -347,6 +351,9 @@ def run_study(
     resume: bool = False, retry_failed: bool = False,
     progress_callback: Callable[[dict[str, Any]], None] | None = None,
     cancel_requested: Callable[[], bool] | None = None,
+    compute_backend: str | None = None,
+    gpu_device: str | None = None,
+    workers: int | str | None = None,
 ) -> dict[str, Any]:
     """Run isolated samples and publish verifiable packages without GUI imports."""
     settings = validate_study_config(config)
@@ -357,6 +364,7 @@ def run_study(
         return _run_study_locked(
             root, target, settings, resume=resume, retry_failed=retry_failed,
             progress_callback=progress_callback, cancel_requested=cancel_requested,
+            compute_backend=compute_backend, gpu_device=gpu_device, workers=workers,
         )
 
 
@@ -364,6 +372,9 @@ def _run_study_locked(
     root: Path, target: Path, settings: dict[str, Any], *, resume: bool,
     retry_failed: bool, progress_callback: Callable[[dict[str, Any]], None] | None,
     cancel_requested: Callable[[], bool] | None,
+    compute_backend: str | None = None,
+    gpu_device: str | None = None,
+    workers: int | str | None = None,
 ) -> dict[str, Any]:
     from app.core.publication_bundle import export_publication_bundle
 
@@ -423,6 +434,15 @@ def _run_study_locked(
                     progress_callback({"sample_id": sample.sample_id, **asdict(event)})
             try:
                 sample_config = _resolve_sample_config(sample, root, settings, table_cache)
+                overrides: dict[str, Any] = {}
+                if compute_backend is not None:
+                    overrides["compute_backend"] = compute_backend
+                if gpu_device is not None:
+                    overrides["gpu_device"] = gpu_device
+                if workers is not None:
+                    overrides["workers"] = workers
+                if overrides:
+                    sample_config = replace(sample_config, **overrides)
                 run = run_auto_batch(root, sample_config, input_paths=sample.files, input_metadata=_input_metadata(sample, root, settings), cache_dir=target / ".cache" / _sample_directory(sample.sample_id), cancel_requested=cancel_requested, progress_callback=progress, table_cache=table_cache)
             finally:
                 table_cache.clear()

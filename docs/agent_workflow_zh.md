@@ -8,8 +8,17 @@
 已有可用环境、样品规则和配置时直接 `run`；安装依赖、查询方法、文件发现按实际缺失信息调用。
 
 ```powershell
-python -m app.cli run --input "D:\SAS\input" --output "D:\SAS\derived\run_001" --config examples/agent_study.json
+python -m app.cli run --input "D:\SAS\input" --output "D:\SAS\derived\run_001" --config examples/agent_study.json --compute auto --workers auto
 ```
+
+查看本机 GPU/CPU 加速能力与实时基准测试（详见 [GPU 与多核加速说明](gpu_acceleration.md)）：
+
+```powershell
+python -m app.cli hardware
+python -m app.cli benchmark --scale quick
+```
+
+支持统一环境变量 `SAXS_COMPUTE_BACKEND=auto|gpu|cuda|opencl|cpu`、`SAXS_GPU_DEVICE=auto|<platform>:<device>|<cuda_idx>|<name_substr>`、`SAXS_WORKERS=auto|<N>`，优先选择独立 NVIDIA GPU（严格避开核显如 AMD `gfx1036`），在无可用 GPU 时自动无损回退至多核 CPU。
 
 缺少运行环境时使用 `python -m pip install -r requirements-headless.txt`；不知道方法 ID 或适用条件时查询 `python -m app.cli methods`；样品分组或帧身份不明确时调用 `python -m app.cli discover --input <目录> --config <配置>`。`discover` 只读，仅发现身份，不解析曲线；`run` 仍在本次调用内确认实际输入，前一次发现不作为内容完整性证明。
 

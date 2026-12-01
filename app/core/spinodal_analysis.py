@@ -14,6 +14,7 @@ from app.core.analysis_schema import (
     RESULT_GROUP_TWO_PHASE,
     merge_standard_metadata,
 )
+from app.core.compute import gpu_screen_model_grid
 from app.core.data_model import AnalysisResult, CurveData
 from app.core.reliability import reliability_from_checks, validity_check, warning_messages_from_checks
 from app.core.transforms import normalize_q_unit
@@ -111,6 +112,8 @@ def fit_teubner_strey_1d(
     *,
     fit_background: bool = True,
     background_subtracted: bool = False,
+    compute_backend: str | None = None,
+    force_gpu: bool = False,
 ) -> AnalysisResult:
     """Fit the Teubner-Strey two-phase correlation model to extract ``(d_TS, xi_TS, f_a)``.
 
@@ -200,6 +203,14 @@ def fit_teubner_strey_1d(
     if xi_seed_lo >= xi_seed_hi:
         xi_seed_lo, xi_seed_hi = xi_lo, xi_hi
 
+    if fit_background:
+        lo = np.array([log_sc_lo, d_lo, xi_lo, 0.0], dtype=float)
+        hi = np.array([log_sc_hi, d_hi, xi_hi, bg_hi], dtype=float)
+    else:
+        lo = np.array([log_sc_lo, d_lo, xi_lo], dtype=float)
+        hi = np.array([log_sc_hi, d_hi, xi_hi], dtype=float)
+
+    seed_vectors: list[np.ndarray] = []
     for k0 in k_seeds:
         d0 = float(np.clip(2.0 * math.pi / max(k0, 1e-8), d_seed_lo, d_seed_hi))
         for xm in xi_mults:
@@ -211,25 +222,55 @@ def fit_teubner_strey_1d(
             log_sc0 = float(np.clip(math.log(sc0), log_sc_lo + 1e-6, log_sc_hi - 1e-6))
             if fit_background:
                 p0 = np.array([log_sc0, d0, xi0, min(0.1 * bg_hi, bg_hi * 0.5)], dtype=float)
-                lo = np.array([log_sc_lo, d_lo, xi_lo, 0.0], dtype=float)
-                hi = np.array([log_sc_hi, d_hi, xi_hi, bg_hi], dtype=float)
             else:
                 p0 = np.array([log_sc0, d0, xi0], dtype=float)
-                lo = np.array([log_sc_lo, d_lo, xi_lo], dtype=float)
-                hi = np.array([log_sc_hi, d_hi, xi_hi], dtype=float)
-            p0 = np.clip(p0, lo, hi)
-            try:
-                res = least_squares(
-                    lambda p: np.log(np.maximum(_eval(p, q_sel), 1e-30)) - ln_I_obs,
-                    p0,
-                    bounds=(lo, hi),
-                    max_nfev=800,
-                )
-            except (ValueError, RuntimeError, FloatingPointError):
-                continue
-            if math.isfinite(float(res.cost)) and float(res.cost) < best_cost:
-                best_cost = float(res.cost)
-                best_fit = res
+            seed_vectors.append(np.clip(p0, lo, hi))
+
+    # GPU/vectorized broad seed-grid pre-screening before SciPy refinement
+    if d_seed_hi > d_seed_lo and xi_seed_hi > xi_seed_lo:
+        d_grid = np.geomspace(max(d_seed_lo, 1e-6), max(d_seed_hi, 1e-5), 8)
+        xi_grid = np.geomspace(max(xi_seed_lo, 1e-6), max(xi_seed_hi, 1e-5), 6)
+        grid_rows: list[list[float]] = []
+        bg_init = min(0.1 * bg_hi, bg_hi * 0.5) if fit_background else 0.0
+        for dg in d_grid:
+            k2_g = (2.0 * math.pi / float(dg)) ** 2
+            for xig in xi_grid:
+                ix2_g = 1.0 / (float(xig) ** 2)
+                fa_g = (ix2_g - k2_g) / (ix2_g + k2_g)
+                sc_g = max(I_pk_obs * max(1.0 - fa_g ** 2, 0.05), 1e-300)
+                lsc_g = float(np.clip(math.log(sc_g), log_sc_lo + 1e-6, log_sc_hi - 1e-6))
+                if fit_background:
+                    grid_rows.append([lsc_g, float(dg), float(xig), bg_init])
+                else:
+                    grid_rows.append([lsc_g, float(dg), float(xig)])
+        cand_mat = np.clip(np.asarray(grid_rows, dtype=float), lo[None, :], hi[None, :])
+        grid_costs = gpu_screen_model_grid(
+            "teubner_strey_log",
+            q_sel,
+            I_sel,
+            cand_mat,
+            log_residual=True,
+            backend=compute_backend,
+            force_gpu=force_gpu,
+        )
+        top_indices = np.argsort(grid_costs)[:2]
+        for idx_top in top_indices:
+            if math.isfinite(float(grid_costs[idx_top])):
+                seed_vectors.append(cand_mat[int(idx_top)])
+
+    for p0 in seed_vectors:
+        try:
+            res = least_squares(
+                lambda p: np.log(np.maximum(_eval(p, q_sel), 1e-30)) - ln_I_obs,
+                p0,
+                bounds=(lo, hi),
+                max_nfev=800,
+            )
+        except (ValueError, RuntimeError, FloatingPointError):
+            continue
+        if math.isfinite(float(res.cost)) and float(res.cost) < best_cost:
+            best_cost = float(res.cost)
+            best_fit = res
 
     if best_fit is None:
         checks = [validity_check("optimizer_converged", False, severity="error", message="Teubner-Strey optimizer failed.")]

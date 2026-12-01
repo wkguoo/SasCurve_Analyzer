@@ -435,6 +435,8 @@ def refresh_ui_help(root: QWidget) -> None:
             text = text or INTERNAL_BUTTON_HELP.get(widget.objectName()) or ACTION_HELP.get(_action_key(widget.text()))
             if not text and isinstance(widget.parentWidget(), QLineEdit) and widget.parentWidget().isClearButtonEnabled():
                 text = "点击清空这个输入框中的文字，随后可重新输入。"
+            elif not text and isinstance(widget.parentWidget(), QTableWidget):
+                text = widget.parentWidget().toolTip() or "点击选中表格中的全部单元格。"
         if text:
             _set_help(widget, text)
         if isinstance(widget, QTabWidget):

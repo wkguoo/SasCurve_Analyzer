@@ -1,9 +1,12 @@
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
+from typing import Callable
 
 import numpy as np
 
+from app.core.compute import resolve_workers
 from app.core.correlation import compute_correlation_function
 from app.core.data_model import AnalysisResult, CurveData
 from app.core.deep_scan import run_deep_scan
@@ -42,6 +45,8 @@ class DeepAnalysisOptions:
     run_invariant: bool = True
     run_information_budget: bool = True
     max_candidates: int = 8
+    workers: int | str = "auto"
+    compute_backend: str = "auto"
 
 
 def default_dmax(curve: CurveData, q_range: tuple[float, float]) -> float:
@@ -70,15 +75,17 @@ def run_deep_analysis(curve: CurveData, options: DeepAnalysisOptions | dict | No
         if bounds is None:
             raise ValueError("Curve contains no finite q values for deep analysis.")
         q_range = bounds
-    results: list[AnalysisResult] = [run_deep_scan(curve, q_range, max_candidates=opts.max_candidates)]
 
+    tasks: list[Callable[[], AnalysisResult]] = [
+        lambda qr=q_range: run_deep_scan(curve, qr, max_candidates=opts.max_candidates)
+    ]
     if opts.run_fractal and opts.sample_type in {"unknown", "fractal", "two_phase", "particle", "polymer"}:
-        results.append(fractal_analysis(curve, q_range))
+        tasks.append(lambda qr=q_range: fractal_analysis(curve, qr))
     if opts.run_invariant:
-        results.append(
-            invariant_with_extrapolation(
+        tasks.append(
+            lambda qr=q_range: invariant_with_extrapolation(
                 curve,
-                q_range,
+                qr,
                 low_q_method=opts.low_q_method,
                 high_q_method=opts.high_q_method,
                 contrast=opts.contrast,
@@ -86,12 +93,12 @@ def run_deep_analysis(curve: CurveData, options: DeepAnalysisOptions | dict | No
             )
         )
     if opts.run_information_budget:
-        results.append(information_budget(curve, q_range))
+        tasks.append(lambda qr=q_range: information_budget(curve, qr))
     if opts.run_porod:
-        results.append(
-            porod_deep_analysis(
+        tasks.append(
+            lambda qr=q_range: porod_deep_analysis(
                 curve,
-                q_range,
+                qr,
                 contrast=opts.contrast,
                 volume_fraction=opts.volume_fraction,
                 absolute_intensity=opts.absolute_intensity,
@@ -99,11 +106,35 @@ def run_deep_analysis(curve: CurveData, options: DeepAnalysisOptions | dict | No
         )
     if opts.run_pr and opts.sample_type in {"unknown", "particle", "polymer"}:
         dmax = opts.dmax if opts.dmax is not None else default_dmax(curve, q_range)
-        results.append(compute_pr(curve, q_range, dmax=dmax, regularization=opts.regularization))
+        tasks.append(
+            lambda qr=q_range, dm=dmax: compute_pr(
+                curve,
+                qr,
+                dmax=dm,
+                regularization=opts.regularization,
+                compute_backend=opts.compute_backend,
+            )
+        )
     if opts.run_lamellar and (opts.sample_type == "lamellar" or opts.shape_model == "lamellar_peak_stack"):
-        results.append(lamellar_analysis(curve, q_range))
+        tasks.append(lambda qr=q_range: lamellar_analysis(curve, qr))
     if opts.run_correlation and opts.sample_type in {"two_phase", "lamellar"}:
-        results.append(compute_correlation_function(curve, q_range, {"r_max": opts.dmax or default_dmax(curve, q_range)}))
+        rmax = opts.dmax or default_dmax(curve, q_range)
+        tasks.append(
+            lambda qr=q_range, rm=rmax: compute_correlation_function(
+                curve,
+                qr,
+                {"r_max": rm, "compute_backend": opts.compute_backend},
+            )
+        )
     if opts.shape_model != "none":
-        results.append(fit_shape_model(curve, q_range, opts.shape_model, fit_background=opts.fit_background))
-    return results
+        tasks.append(
+            lambda qr=q_range: fit_shape_model(curve, qr, opts.shape_model, fit_background=opts.fit_background)
+        )
+
+    eff_workers = resolve_workers(opts.workers, n_tasks=len(tasks))
+    if eff_workers <= 1 or len(tasks) <= 1:
+        return [task() for task in tasks]
+
+    with ThreadPoolExecutor(max_workers=eff_workers) as executor:
+        futures = [executor.submit(task) for task in tasks]
+        return [future.result() for future in futures]

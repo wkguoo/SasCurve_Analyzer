@@ -7,6 +7,7 @@ from scipy.optimize import nnls
 
 from app.core.analysis_schema import EXPORT_TABLE_PR_DISTRIBUTION, RESULT_GROUP_PR, merge_standard_metadata
 from app.core.array_utils import sort_arrays_by_q
+from app.core.compute import gpu_matvec, gpu_sinc_kernel
 from app.core.data_model import AnalysisResult, CurveData
 from app.core.reliability import reliability_from_checks, validity_check, warning_messages_from_checks
 
@@ -40,6 +41,8 @@ def compute_pr(
     regularization: float | None = None,
     *,
     r_points: int = 80,
+    compute_backend: str | None = None,
+    force_gpu: bool = False,
 ) -> AnalysisResult:
     if isinstance(dmax, bool):
         raise ValueError("dmax must be a finite positive number.")
@@ -119,11 +122,13 @@ def compute_pr(
             r_candidate = np.linspace(0.0, dmax, r_points)
             dr = float(r_candidate[1] - r_candidate[0])
             with np.errstate(over="ignore", divide="ignore", invalid="ignore"):
-                qr = np.outer(q, r_candidate)
-                kernel = np.ones_like(qr)
-                nonzero = np.abs(qr) > 1e-12
-                kernel[nonzero] = np.sin(qr[nonzero]) / qr[nonzero]
-                kernel *= dr
+                kernel = gpu_sinc_kernel(
+                    q,
+                    r_candidate,
+                    dr=dr,
+                    backend=compute_backend,
+                    force_gpu=force_gpu,
+                )
                 smooth = _second_difference_matrix(r_candidate.size)
                 lhs = np.vstack([kernel, np.sqrt(regularization) * smooth])
                 rhs = np.concatenate([intensity, np.zeros(smooth.shape[0])])
@@ -133,7 +138,12 @@ def compute_pr(
                 warning_module.simplefilter("ignore", RuntimeWarning)
                 pr_candidate, _ = nnls(lhs, rhs)
                 with np.errstate(over="ignore", invalid="ignore"):
-                    fit_candidate = kernel @ pr_candidate
+                    fit_candidate = gpu_matvec(
+                        kernel,
+                        pr_candidate,
+                        backend=compute_backend,
+                        force_gpu=force_gpu,
+                    )
                     residual_candidate = intensity - fit_candidate
                     raw_solution, *_ = np.linalg.lstsq(lhs, rhs, rcond=None)
                     area_candidate = float(np.trapezoid(pr_candidate, r_candidate))

@@ -986,9 +986,22 @@ def _run_integrals(curve: CurveData, q_range: tuple[float, float], config: AutoB
     )
 
 
+_DEFAULT_COMPUTE_PR = compute_pr
+_DEFAULT_COMPUTE_CORRELATION = compute_correlation_function
+
+
 def _run_pr(curve: CurveData, q_range: tuple[float, float], config: AutoBatchConfig) -> AnalysisResult:
     if config.pr_dmax is None:
         raise ValueError("A user-supplied pr_dmax is required before P(r) analysis can run.")
+    if compute_pr is _DEFAULT_COMPUTE_PR:
+        return compute_pr(
+            curve,
+            q_range,
+            dmax=config.pr_dmax,
+            regularization=config.pr_regularization,
+            r_points=config.pr_r_points,
+            compute_backend=getattr(config, "compute_backend", None),
+        )
     return compute_pr(
         curve,
         q_range,
@@ -999,7 +1012,12 @@ def _run_pr(curve: CurveData, q_range: tuple[float, float], config: AutoBatchCon
 
 
 def _run_correlation(curve: CurveData, q_range: tuple[float, float], config: AutoBatchConfig) -> AnalysisResult:
-    del config
+    if compute_correlation_function is _DEFAULT_COMPUTE_CORRELATION:
+        return compute_correlation_function(
+            curve,
+            q_range,
+            options={"compute_backend": getattr(config, "compute_backend", None)},
+        )
     return compute_correlation_function(curve, q_range)
 
 

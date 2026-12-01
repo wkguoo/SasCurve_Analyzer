@@ -17,9 +17,14 @@ Agent-driven unattended studies are available through `python -m app.cli` withou
 
 ```powershell
 python -m pip install -r requirements-headless.txt
+python -m pip install -r requirements-gpu.txt   # optional: PyOpenCL FP64 GPU + multi-core sizing
+python -m app.cli hardware
+python -m app.cli benchmark
 python -m app.cli discover --input "D:\SAS\input" --config examples/agent_study.json
-python -m app.cli run --input "D:\SAS\input" --output "D:\SAS\derived\run_001" --config examples/agent_study.json
+python -m app.cli run --input "D:\SAS\input" --output "D:\SAS\derived\run_001" --config examples/agent_study.json --compute auto --workers auto
 ```
+
+See [GPU & Multi-Core Acceleration](docs/gpu_acceleration.md) for environment variables (`SAXS_COMPUTE_BACKEND`, `SAXS_GPU_DEVICE`, `SAXS_WORKERS`), discrete-NVIDIA priority over integrated GPUs, and RTX 5060 Ti (`sm_120`) CUDA/OpenCL readiness.
 
 The software is intended for materials researchers working with reduced 1D SAXS/SANS/WAXS-SAXS curve files. It focuses on practical curve inspection, non-destructive data handling, model-free feature extraction, batch comparison, and traceable reporting.
 

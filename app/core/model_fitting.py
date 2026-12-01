@@ -15,6 +15,7 @@ import numpy as np
 from scipy.optimize import OptimizeWarning, curve_fit
 
 from app.core.analysis_schema import EXPORT_TABLE_FIT_CURVES, RESULT_GROUP_SHAPE_FIT, merge_standard_metadata
+from app.core.compute import gpu_screen_model_grid
 from app.core.data_model import AnalysisResult, CurveData
 from app.core.fit_diagnostics import build_residual_rows, covariance_to_correlation, fit_diagnostics, parameter_records
 from app.core.model_parameters import DERIVED_PARAMETER_BUILDERS, derived_model_parameters
@@ -573,6 +574,58 @@ def _base_result(
     )
 
 
+def screen_model_initial_grid(
+    curve: CurveData,
+    q_range: tuple[float, float],
+    model_name: str,
+    candidate_params: Sequence[Sequence[float]] | np.ndarray,
+    *,
+    log_residual: bool = False,
+    compute_backend: str | None = None,
+    force_gpu: bool = False,
+) -> list[dict[str, Any]]:
+    """Screen a batch of candidate initial vectors on GPU/CPU before SciPy refinement.
+
+    Returns candidates ordered by ascending residual cost with named parameter dicts.
+    """
+    if model_name not in MODEL_FUNCTIONS or model_name not in MODEL_SPECS:
+        raise ValueError(f"Unsupported shape model: {model_name}")
+    spec = MODEL_SPECS[model_name]
+    q, observed, sigma, _orig, _excl, _warns = _select_curve_data(curve, q_range)
+    cand_mat = np.asarray(candidate_params, dtype=float)
+    if cand_mat.ndim != 2 or cand_mat.shape[1] != len(spec.parameter_names):
+        raise ValueError(
+            f"candidate_params must have shape (n_candidates, {len(spec.parameter_names)}) for model {model_name!r}"
+        )
+    if q.size == 0 or cand_mat.shape[0] == 0:
+        return []
+    costs = gpu_screen_model_grid(
+        model_name,
+        q,
+        observed,
+        cand_mat,
+        sigma=sigma,
+        log_residual=log_residual,
+        backend=compute_backend,
+        force_gpu=force_gpu,
+    )
+    order = np.argsort(costs, kind="stable")
+    ranked: list[dict[str, Any]] = []
+    for idx in order:
+        cost_val = _finite_float(costs[int(idx)])
+        ranked.append(
+            {
+                "candidate_index": int(idx),
+                "cost": cost_val,
+                "parameters": {
+                    name: _finite_float(cand_mat[int(idx), col])
+                    for col, name in enumerate(spec.parameter_names)
+                },
+            }
+        )
+    return ranked
+
+
 def fit_shape_model_complete(
     curve: CurveData,
     q_range: tuple[float, float],
@@ -582,6 +635,9 @@ def fit_shape_model_complete(
     fit_background: bool = True,
     warm_start: Mapping[str, Any] | None = None,
     batch_median_parameters: Mapping[str, Any] | None = None,
+    compute_backend: str | None = None,
+    screen_seed_grid: bool = False,
+    seed_grid_size: int = 128,
 ) -> AnalysisResult:
     """Fit one shape model with diagnostics, retries, and derived quantities.
 
@@ -624,6 +680,36 @@ def fit_shape_model_complete(
         (f"jittered_multistart_{index + 1}", vector)
         for index, vector in enumerate(_deterministic_jittered_vectors(defaults, lower, upper, model_name=model_name))
     )
+    if screen_seed_grid and q.size >= len(names) + 3 and int(seed_grid_size) > 0:
+        grid_rng = np.random.default_rng(20261201 + sum((i + 1) * ord(ch) for i, ch in enumerate(model_name)))
+        n_grid = int(seed_grid_size)
+        grid_candidates = np.empty((n_grid, len(names)), dtype=float)
+        for row_idx in range(n_grid):
+            cand = defaults.copy()
+            for p_idx, val in enumerate(cand):
+                lo_v = float(lower[p_idx])
+                hi_v = float(upper[p_idx])
+                if not fit_background and names[p_idx] == "background":
+                    continue
+                if np.isfinite(lo_v) and np.isfinite(hi_v):
+                    cand[p_idx] = grid_rng.uniform(lo_v, hi_v)
+                elif np.isfinite(lo_v) and lo_v >= 0.0:
+                    cand[p_idx] = max(1e-300, val) * float(np.exp(grid_rng.normal(0.0, 0.75)))
+                else:
+                    cand[p_idx] = val + grid_rng.normal(0.0, 0.5) * max(1.0, abs(val))
+            grid_candidates[row_idx] = _inside_bounds(cand, lower, upper)
+        costs = gpu_screen_model_grid(
+            model_name,
+            q,
+            observed,
+            grid_candidates,
+            sigma=sigma,
+            log_residual=False,
+            backend=compute_backend,
+        )
+        best_idx = int(np.argmin(costs))
+        if np.isfinite(float(costs[best_idx])):
+            attempt_vectors.append(("gpu_grid_screened", grid_candidates[best_idx].copy()))
 
     enough_points = q.size >= len(names) + 3
     attempts: list[dict[str, Any]] = []
@@ -1029,4 +1115,5 @@ __all__ = [
     "fit_all_allowed_models",
     "fit_shape_model",
     "fit_shape_model_complete",
+    "screen_model_initial_grid",
 ]

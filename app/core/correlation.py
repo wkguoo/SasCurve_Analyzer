@@ -4,6 +4,7 @@ import numpy as np
 from scipy.signal import find_peaks
 
 from app.core.analysis_schema import EXPORT_TABLE_CORRELATION_FUNCTION, RESULT_GROUP_TWO_PHASE, merge_standard_metadata
+from app.core.compute import gpu_cosine_transform
 from app.core.data_model import AnalysisResult, CurveData
 from app.core.reliability import reliability_from_checks, validity_check, warning_messages_from_checks
 
@@ -63,11 +64,17 @@ def compute_correlation_function(
                 transform_normalization = denom
                 transform_normalization_status = "available"
                 transform_normalization_invalid_reason = None
-                for index, rv in enumerate(r):
-                    with np.errstate(over="ignore", invalid="ignore"):
-                        gamma_candidate = float(np.trapezoid(weighted * np.cos(q * rv), q) / denom)
-                    if np.isfinite(gamma_candidate):
-                        gamma[index] = gamma_candidate
+                gamma_values, _ = gpu_cosine_transform(
+                    q,
+                    intensity,
+                    r,
+                    weighted=weighted,
+                    denom=denom,
+                    backend=options.get("compute_backend"),
+                    force_gpu=bool(options.get("force_gpu", False)),
+                )
+                finite_gamma = np.isfinite(gamma_values)
+                gamma[finite_gamma] = gamma_values[finite_gamma]
             else:
                 transform_normalization_status = "invalid_value"
                 transform_normalization_invalid_reason = "The q^2 I(q) transform normalization was zero, overflowed, or became non-finite."
