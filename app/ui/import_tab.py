@@ -20,7 +20,7 @@ from PySide6.QtWidgets import (
 
 from app.core.batch_import import create_in_situ_group, import_in_situ_series, infer_curve_columns
 from app.core.import_preview import format_import_preview, preview_curve_file
-from app.core.io import load_curve, TableReadCache
+from app.core.io import load_curve, source_header_metadata_from_table, TableReadCache
 from app.core.records import create_history_record
 from app.core.transforms import convert_q_unit
 from app.core.user_messages import exception_detail, format_user_message, UserMessage
@@ -281,7 +281,7 @@ class ImportTab(QWidget):
             self,
             "选择 SAS 曲线数据",
             "",
-            "Data files (*.csv *.txt *.dat);;All files (*)",
+            "Data files (*.csv *.tsv *.txt *.dat);;All files (*)",
         )
         if path:
             self.selected_file = Path(path)
@@ -308,7 +308,12 @@ class ImportTab(QWidget):
         try:
             from app.core.io import read_table
 
-            columns = infer_curve_columns(self._table_cache.read(path, read_table).columns)
+            df = self._table_cache.read(path, read_table)
+            columns = infer_curve_columns(
+                df.columns,
+                df=df,
+                header_metadata=source_header_metadata_from_table(df),
+            )
         except Exception as exc:
             self.log.append(
                 format_user_message(
@@ -436,7 +441,7 @@ class ImportTab(QWidget):
             self,
             "批量选择 SAS 曲线数据",
             "",
-            "Data files (*.csv *.txt *.dat);;All files (*)",
+            "Data files (*.csv *.tsv *.txt *.dat);;All files (*)",
         )
         if not paths:
             return

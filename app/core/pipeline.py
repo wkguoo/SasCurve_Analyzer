@@ -43,7 +43,16 @@ def run_pipeline(curves: list[CurveData], steps: list[PipelineStep], *, template
     for step in steps:
         try:
             curve = curve_map[step.input_ids[0]]
-            q_range = tuple(step.parameters.get("q_range", (float(curve.q.min()), float(curve.q.max()))))
+            q_range_param = step.parameters.get("q_range")
+            if q_range_param is None:
+                from app.core.array_utils import finite_q_bounds
+
+                bounds = finite_q_bounds(curve)
+                if bounds is None:
+                    raise ValueError(f"Curve '{curve.name}' contains no finite q values.")
+                q_range = bounds
+            else:
+                q_range = tuple(q_range_param)
             result = None
             if step.step_type == "validate":
                 report = validate_curve(curve)

@@ -496,8 +496,14 @@ class AnalysisTab(QWidget):
         if curve is None:
             self.output.setPlainText("尚未选择曲线。")
             return
-        self.q_min.setValue(float(curve.q.min()))
-        self.q_max.setValue(float(curve.q.max()))
+        from app.core.array_utils import finite_q_bounds
+
+        bounds = finite_q_bounds(curve)
+        if bounds is None:
+            self.output.setPlainText("当前曲线没有可用的有限 q 数据。")
+            return
+        self.q_min.setValue(bounds[0])
+        self.q_max.setValue(bounds[1])
         self.range_source = "current curve raw q range"
 
     def _set_manual_range_source(self) -> None:

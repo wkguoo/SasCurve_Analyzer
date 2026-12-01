@@ -6,6 +6,7 @@ from app.core.analysis_schema import RESULT_GROUP_INVARIANT, merge_standard_meta
 from app.core.data_model import AnalysisResult, CurveData
 from app.core.model_free import guinier_analysis, power_law_analysis
 from app.core.reliability import reliability_from_checks, validity_check, warning_messages_from_checks
+from app.core.unit_checks import contrast_to_a_inv2, invariant_q_to_a_inv4_factor
 
 
 def _valid_range(curve: CurveData, q_range: tuple[float, float]) -> tuple[np.ndarray, np.ndarray]:
@@ -88,6 +89,7 @@ def invariant_with_extrapolation(
     low_q_method: str = "disabled",
     high_q_method: str = "disabled",
     contrast: float | None = None,
+    contrast_unit: str | None = None,
     absolute_intensity: bool = False,
 ) -> AnalysisResult:
     contrast_value = None
@@ -280,6 +282,9 @@ def invariant_with_extrapolation(
 
     contrast_factor = None
     volume_fraction_candidate = None
+    contrast_unit_canonical: str | None = None
+    contrast_a_inv2: float | None = None
+    q_total_a_inv4: float | None = None
     volume_fraction_prerequisite_reasons: list[str] = []
     if not absolute_intensity:
         volume_fraction_prerequisite_reasons.append("Absolute intensity calibration is required.")
@@ -289,10 +294,27 @@ def invariant_with_extrapolation(
         volume_fraction_prerequisite_reasons.append("At least five valid q points are required.")
     if q_total is None or not np.isfinite(q_total) or q_total <= 0:
         volume_fraction_prerequisite_reasons.append("The total invariant must be finite and positive.")
+    q_unit_bridge_factor: float | None = None
+    if contrast_unit is not None and contrast_status == "satisfied" and contrast_value is not None:
+        contrast_a_inv2, contrast_unit_canonical, unit_reason = contrast_to_a_inv2(contrast_value, contrast_unit)
+        if unit_reason is not None or contrast_a_inv2 is None:
+            volume_fraction_prerequisite_reasons.append(unit_reason or "Invalid contrast_unit.")
+        else:
+            q_unit_bridge_factor, q_bridge_reason = invariant_q_to_a_inv4_factor(curve.q_unit, curve.intensity_unit)
+            if q_bridge_reason is not None or q_unit_bridge_factor is None:
+                volume_fraction_prerequisite_reasons.append(q_bridge_reason or "Incompatible curve units for contrast_unit bridge.")
     can_estimate_volume_fraction = not volume_fraction_prerequisite_reasons
     if can_estimate_volume_fraction:
         with np.errstate(over="ignore", invalid="ignore", divide="ignore"):
-            contrast_factor_candidate = q_total / (2.0 * np.pi**2 * contrast_value**2)
+            if contrast_unit is not None and contrast_a_inv2 is not None and q_unit_bridge_factor is not None:
+                q_total_a_inv4_candidate = q_total * q_unit_bridge_factor
+                if np.isfinite(q_total_a_inv4_candidate):
+                    q_total_a_inv4 = float(q_total_a_inv4_candidate)
+                    contrast_factor_candidate = q_total_a_inv4 / (2.0 * np.pi**2 * contrast_a_inv2**2)
+                else:
+                    contrast_factor_candidate = float("nan")
+            else:
+                contrast_factor_candidate = q_total / (2.0 * np.pi**2 * contrast_value**2)
         if np.isfinite(contrast_factor_candidate):
             contrast_factor = float(contrast_factor_candidate)
             if 0.0 <= contrast_factor <= 0.25:
@@ -380,6 +402,9 @@ def invariant_with_extrapolation(
         "porod_plateau_invalid_reason": porod_plateau_invalid_reason,
         "porod_plateau_relative_spread": porod_plateau_relative_spread,
         "contrast": contrast_value,
+        "contrast_unit": contrast_unit_canonical or contrast_unit,
+        "contrast_A_inv2": contrast_a_inv2,
+        "Q_total_A_inv4": q_total_a_inv4,
         "contrast_status": contrast_status,
         "contrast_invalid_reason": contrast_reason,
         "absolute_intensity": absolute_intensity,
@@ -427,7 +452,13 @@ def invariant_with_extrapolation(
         curve=curve,
         analysis_type="invariant_deep",
         q_range=q_range,
-        parameters={"low_q_method": low_q_method, "high_q_method": high_q_method, "contrast": contrast_value, "absolute_intensity": absolute_intensity},
+        parameters={
+            "low_q_method": low_q_method,
+            "high_q_method": high_q_method,
+            "contrast": contrast_value,
+            "contrast_unit": contrast_unit_canonical or contrast_unit,
+            "absolute_intensity": absolute_intensity,
+        },
         results=results,
         warnings=warning_messages_from_checks(checks),
     )

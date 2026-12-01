@@ -6,7 +6,7 @@ from typing import Any
 import numpy as np
 import pandas as pd
 
-from app.core.array_utils import sort_arrays_by_q
+from app.core.array_utils import finite_q_bounds, sort_arrays_by_q
 from app.core.data_model import CurveData, CurveGroup, HistoryRecord, utc_now_iso
 from app.core.unit_checks import validate_compatible_curve_units
 
@@ -16,11 +16,20 @@ def create_curve_group(name: str, curves: list[CurveData], metadata: dict | None
 
 
 def _common_q_grid(curves: list[CurveData]) -> np.ndarray:
-    q_min = max(float(np.nanmin(curve.q)) for curve in curves)
-    q_max = min(float(np.nanmax(curve.q)) for curve in curves)
-    if q_min >= q_max:
+    finite_bounds = []
+    finite_sizes = []
+    for curve in curves:
+        finite = np.isfinite(curve.q) & np.isfinite(curve.intensity)
+        if not np.any(finite):
+            raise ValueError("Curves do not share an overlapping q range.")
+        q_finite = curve.q[finite]
+        finite_bounds.append((float(np.min(q_finite)), float(np.max(q_finite))))
+        finite_sizes.append(int(q_finite.size))
+    q_min = max(bounds[0] for bounds in finite_bounds)
+    q_max = min(bounds[1] for bounds in finite_bounds)
+    if not (np.isfinite(q_min) and np.isfinite(q_max)) or q_min >= q_max:
         raise ValueError("Curves do not share an overlapping q range.")
-    point_count = min(curve.q.size for curve in curves)
+    point_count = min(finite_sizes)
     return np.linspace(q_min, q_max, point_count)
 
 
@@ -122,10 +131,23 @@ def average_replicates(curves: list[CurveData], *, interpolate: bool = True, nam
         if not interpolate:
             raise ValueError("q grids differ; set interpolate=True to average on a common q grid.")
         q_grid = _common_q_grid(curves)
-        sorted_inputs = [sort_arrays_by_q(curve.q, curve.intensity) for curve in curves]
-        intensities = np.vstack([np.interp(q_grid, q_sorted, intensity_sorted) for q_sorted, intensity_sorted in sorted_inputs])
+
+        def _interp_finite_pair(q_values: np.ndarray, y_values: np.ndarray) -> np.ndarray | None:
+            finite = np.isfinite(q_values) & np.isfinite(y_values)
+            if int(np.sum(finite)) < 2:
+                return None
+            q_sorted, y_sorted = sort_arrays_by_q(q_values[finite], y_values[finite])
+            return np.interp(q_grid, q_sorted, y_sorted)
+
+        interp_intensities = []
+        for curve in curves:
+            interpolated = _interp_finite_pair(curve.q, curve.intensity)
+            if interpolated is None:
+                raise ValueError(f"Curve '{curve.name}' has fewer than two finite (q, I) points for interpolation.")
+            interp_intensities.append(interpolated)
+        intensities = np.vstack(interp_intensities)
         errors = [
-            None if curve.error is None else np.interp(q_grid, *sort_arrays_by_q(curve.q, curve.error))
+            None if curve.error is None else _interp_finite_pair(curve.q, curve.error)
             for curve in curves
         ]
         interpolation_method = "linear"
@@ -148,13 +170,14 @@ def average_replicates(curves: list[CurveData], *, interpolate: bool = True, nam
         "interpolation_method": interpolation_method,
         "measurement_error_available": measurement_error is not None,
     }
+    q_bounds = finite_q_bounds(q_grid)
     history_entry = {
         "action": "average_replicates",
         "created_at": utc_now_iso(),
         "parent_ids": metadata["parent_ids"],
         "interpolation_method": interpolation_method,
-        "q_min": float(q_grid.min()),
-        "q_max": float(q_grid.max()),
+        "q_min": None if q_bounds is None else q_bounds[0],
+        "q_max": None if q_bounds is None else q_bounds[1],
         "points": int(q_grid.size),
         "warnings": warnings,
     }

@@ -1,8 +1,10 @@
 # 一维 SAXS 导入与误差列
 
-批量导入支持 `mean_intensity`、`I_abs_cm_inv`、`I_abs_cm^-1` 和现有 I 列名。q 单位仍由列名或显式配置确定；强度列名标注 cm⁻¹不构成独立的绝对标定证据。
+批量与单曲线导入支持 `.csv`、`.tsv`、`.txt`、`.dat` 文件，兼容 `AbsSAXS` / `AI-SASfit` / `WingSAXS` 单曲线表头（如 `Q_A^-1`、`q_nm-1`、`q_center`、`I_abs_cm^-1`、`I_abs_mean_cm^-1`、`mean_intensity`、`raw_mean` 等）以及 `# key: value` 注释头元数据（`q_unit`、`intensity_unit`、`intensity_state`、`corrections_applied`、`do_not_repeat`、`uncertainty_kind`）。q 与强度单位按“列名 -> 注释头元数据 -> 单值单位列 -> 默认假设（带警告）”顺序解析；强度列名标注 `cm^-1` 仍不构成独立的绝对标定证据。多帧长表（`frame_index` 多值）、多扇区表（`sector_index` 多值）、非 Q 角度表（`angle_deg`/`chi`/`two_theta`）及非物理单位（`pixel`）会显式拒绝导入（fail-closed）。
 
-`std_intensity` 表示帧间标准差。与 `mean_intensity` 或 `n_frames` 同时出现的 std 列也采用该含义；单独的 `std` 含义不明。它们保留在 `curve.metadata.non_measurement_error`，不填入用于拟合和误差传播的 `curve.error`。普通 error、sigma、sigma_I、dI 等按其声明作为点对点误差。未知第三列不会自动被选为误差列。
+`std_intensity`、`I_abs_std_cm^-1` 及与均值/帧数列并存的 `std` 表示帧间标准差（`series_std`），单独的 `std` 归类为 `unknown`；它们保留在 `curve.metadata.non_measurement_error`，不填入用于拟合的 `curve.error`。`Error_CombinedStandard`、`u_I_*`、`error`、`sigma`、`sigma_I`、`dI` 等归类为 `measurement`；`Error_Statistical`、`dI_stat_partial_cm^-1`、`u_I_stat` 及带计数上下文的 `sem` 归类为 `partial_known_component`（保留于 `curve.error` 并记录 `uncertainty_is_partial=True` 与警告，表明不含系统误差）。若合并误差列全为 `NaN`，会优先回退至有限统计误差列；若全部候选误差列均为 `NaN`，则设 `curve.error=None`、`uncertainty_kind="missing"`、`uncertainty_all_nan=True`，绝不保留全 `NaN` 误差数组或伪造 sigma。
+
+单曲线 CSV 导出（`export_curve_csv`）默认在 `q,I[,error]` 表头上方写入 `# q_unit:`、`# intensity_unit:`、`# uncertainty_kind:` 及已有溯源头（不凭空伪造 `# intensity_state:`），并以显式 `NaN` 序列化缺失值，便于跨软件往返与下游读取；可通过 `include_metadata_header=False` 输出无注释头裸表。
 
 导入预览显示 `uncertainty_kind` 和相应警告。若数据提供者明确确认 std 是点对点测量误差，可在 `load_curve(..., error_column='std', metadata={'uncertainty_kind': 'measurement'})` 中声明；不能为了得到统计量而更改声明。
 

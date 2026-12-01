@@ -112,9 +112,11 @@ def _curve_metadata_for_export(metadata: dict[str, Any]) -> dict[str, Any]:
         "sample_id", "series_id", "frame_index", "frame_label", "sequence_order",
         "acquisition_time", "time_s", "source_sha256", "source_relative_path",
         "processing_branch", "uncertainty_kind", "uncertainty_column",
+        "uncertainty_all_nan", "uncertainty_is_partial",
         "source_q_unit", "source_intensity_unit", "q_unit_source",
         "intensity_unit_source", "q_unit_target", "q_unit_conversion_factor",
-        "calibration_status", "calibration_evidence", "import_q_range_filter",
+        "calibration_status", "calibration_evidence", "intensity_state",
+        "corrections_applied", "do_not_repeat", "import_q_range_filter",
     )
     return {key: metadata[key] for key in fields if key in metadata}
 

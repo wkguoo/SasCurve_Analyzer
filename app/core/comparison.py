@@ -17,14 +17,20 @@ def _aligned_values(curve_a: CurveData, curve_b: CurveData, *, interpolate: bool
         return q_a.copy(), a_intensity.copy(), b_intensity.copy(), warnings
     if not interpolate:
         raise ValueError("q grids differ; set interpolate=True to compare on a common q grid.")
-    q_min = max(float(np.nanmin(q_a)), float(np.nanmin(q_b)))
-    q_max = min(float(np.nanmax(q_a)), float(np.nanmax(q_b)))
-    if q_min >= q_max:
+    finite_a = np.isfinite(q_a) & np.isfinite(a_intensity)
+    finite_b = np.isfinite(q_b) & np.isfinite(b_intensity)
+    if not np.any(finite_a) or not np.any(finite_b):
         raise ValueError("Curves do not share an overlapping q range.")
-    point_count = min(q_a.size, q_b.size)
+    q_a_clean, a_clean = q_a[finite_a], a_intensity[finite_a]
+    q_b_clean, b_clean = q_b[finite_b], b_intensity[finite_b]
+    q_min = max(float(np.min(q_a_clean)), float(np.min(q_b_clean)))
+    q_max = min(float(np.max(q_a_clean)), float(np.max(q_b_clean)))
+    if not (np.isfinite(q_min) and np.isfinite(q_max)) or q_min >= q_max:
+        raise ValueError("Curves do not share an overlapping q range.")
+    point_count = min(q_a_clean.size, q_b_clean.size)
     q_grid = np.linspace(q_min, q_max, point_count)
     warnings.append("q grids differed; both curves were linearly interpolated to a common q grid.")
-    return q_grid, np.interp(q_grid, q_a, a_intensity), np.interp(q_grid, q_b, b_intensity), warnings
+    return q_grid, np.interp(q_grid, q_a_clean, a_clean), np.interp(q_grid, q_b_clean, b_clean), warnings
 
 
 def compare_curves(curve_a: CurveData, curve_b: CurveData, comparison_type: str, *, interpolate: bool = True) -> ComparisonResult:
@@ -62,7 +68,8 @@ def compare_curves(curve_a: CurveData, curve_b: CurveData, comparison_type: str,
 def normalized_intensity(curve: CurveData, normalization_type: str, *, q_ref: float | None = None) -> tuple[np.ndarray, list[str]]:
     warnings = ["Normalization is for display or shape comparison only; original CurveData is not modified."]
     if normalization_type == "I/Imax":
-        denom = float(np.nanmax(curve.intensity))
+        finite_intensity = curve.intensity[np.isfinite(curve.intensity)]
+        denom = float(np.max(finite_intensity)) if finite_intensity.size else float("nan")
     elif normalization_type == "I/I(q_ref)":
         if q_ref is None:
             raise ValueError("q_ref is required for I/I(q_ref).")
@@ -76,7 +83,7 @@ def normalized_intensity(curve: CurveData, normalization_type: str, *, q_ref: fl
         denom = float(np.trapezoid(q_sorted**2 * intensity_sorted, q_sorted))
     else:
         raise ValueError(f"Unsupported normalization_type: {normalization_type}")
-    if abs(denom) <= 1e-12:
+    if not np.isfinite(denom) or abs(denom) <= 1e-12:
         warnings.append("Normalization denominator is zero or near zero.")
         return np.full_like(curve.intensity, np.nan, dtype=float), warnings
     return curve.intensity / denom, warnings

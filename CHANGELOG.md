@@ -1,5 +1,26 @@
 # CHANGELOG
 
+## 2026-12-01 - Cross-project 1D SAXS interop, spinodal/numerical hardening, and contrast unit bridge
+
+- **Cross-project 1D import & provenance (`app/core/io.py`, `app/core/batch_import.py`, `app/core/batch_inputs.py`, `app/core/uncertainty.py`, `app/core/import_preview.py`, `app/core/result_package.py`, `app/core/study.py`, `app/ui/import_tab.py`)**:
+  - Fixed the CSV/TSV delimiter parser in `read_table()` (`sep=r"[,\t ]+"` previously collapsed empty cells like `,,,` and split cells containing spaces) using explicit comma/tab/whitespace sniffing.
+  - Added `.tsv` support across discovery, study, CLI, and GUI import dialogs; parsed `# key: value` provenance comment headers (`q_unit`, `intensity_unit`, `intensity_state`, `corrections_applied`, `do_not_repeat`, `uncertainty_kind`) without fabricating `calibration_status`.
+  - Expanded `AbsSAXS` / `AI-SASfit` / `WingSAXS` 1D column recognition (`Q_A^-1`, `q_A-1`, `q_nm-1`, `I_abs_cm^-1`, `I_abs_mean_cm^-1`, `q_center`, `raw_mean`, `Error_CombinedStandard`, `Error_Statistical`, `dI_stat_partial_cm^-1`, `u_I_*`, `I_abs_std_cm^-1`, `sem`).
+  - Added all-`NaN` uncertainty fallback: prefers finite combined error (`measurement`), falls back to statistical error as `partial_known_component`, and converts all-`NaN` error columns cleanly to `curve.error = None` with `uncertainty_kind = "missing"` and `uncertainty_all_nan = True` (never retaining an all-`NaN` sigma array or fabricating uncertainty).
+  - Added fail-closed guards rejecting multi-frame (`frame_index`), multi-sector (`sector_index`), non-Q angular (`angle_deg`/`chi`/`two_theta`), and non-physical unit (`pixel`) tables.
+- **Unit-preserving 1D CSV export (`app/core/export.py`)**:
+  - `export_curve_csv()` now writes `# q_unit:`, `# intensity_unit:`, `# uncertainty_kind:`, and explicit provenance headers (`# intensity_state:` only when already present in metadata) above backward-compatible `q,I[,error]` columns with explicit `NaN` serialization (`na_rep="NaN"`) for lossless round-trip and clean consumption by `AI-sasview` / `AI-SASfit`. `include_metadata_header=False` remains available for bare CSV output.
+- **Contrast unit bridge & numerical hardening (`app/core/unit_checks.py`, `app/core/invariant_analysis.py`, `app/core/porod_analysis.py`, `app/core/spinodal_analysis.py`, `app/core/shape_models.py`, `app/core/transforms.py`, `app/core/array_utils.py`, `app/core/batch.py`, `app/core/comparison.py`, `app/core/batch_cache.py`, `app/core/validation.py`, `app/core/model_catalog.py`, UI tabs)**:
+  - Added optional `contrast_unit` support (`A^-2`, `10^-6 A^-2`, `nm^-2`, `cm^-2`) to `invariant_with_extrapolation()` and `porod_deep_analysis()` using shared `cm^-1` and `q`-unit conversion factors (`1e-8`/`1e-11` for `Q`, `1e-8`/`1e-12` for `K_p`), failing closed on non-`cm^-1` curves or unsupported contrast units while preserving legacy `contrast_unit=None` behavior.
+  - Hardened `teubner_strey_model` (sum-of-squares denominator avoiding cancellation near `q ~ 2pi/d` for large `xi/d`), `fit_teubner_strey_1d` (adaptive log-scale bounds and safe `d`/`xi` bounds), `spinodal_interface_and_topology` (guarded `exp` against `OverflowError`, `cm^-1` intensity-unit gate on `sigma_rho_A_inv2`), and `analyze_spinodal_sequence` (empty-frame guard, duplicate-q collapsing, explicit `background_subtracted` default gating).
+  - Registered `teubner_strey_model` in `MODEL_CATALOG`; expanded `normalize_q_unit` aliases; replaced unsafe `.q.min()`/`.q.max()` calls with `finite_q_bounds()`; filtered non-finite `(q, I)` before interpolation in `batch.py`/`comparison.py`; added `q_inf`/`intensity_inf`/`error_inf` validation checks; ensured atomic cache write cleanup on failure; resolved all 18 pre-existing `ruff` lint warnings.
+- **Verification**:
+  - `py -3.12 -m ruff check app tests scripts main.py`: **0 errors** (down from 18 baseline warnings).
+  - `scripts/select_tests.py --full --run --headless`: **255 passed** (includes `tests/test_interop_contracts.py` and `tests/test_spinodal_analysis.py`).
+  - `scripts/select_tests.py --full --run` (`QT_QPA_PLATFORM=offscreen`, `MPLBACKEND=Agg`): **754 passed, 7 pre-existing warnings** (3 SciPy `PeakPropertyWarning`, 4 Matplotlib DejaVu CJK glyph warnings).
+  - `scripts/check_ui_quality.py`: **passed** (16 offscreen screenshots, `source_unchanged: true`).
+  - Limits: 1D reduced/calibrated data only; multi-frame/multi-sector/azimuthal tables remain fail-closed until split externally; `# intensity_state:` is passed through verbatim and never inferred from column names alone.
+
 ## 2026-11-27 - Add 1D metallic spinodal decomposition & Teubner-Strey analysis
 
 - Registered the unit-forward-normalized `teubner_strey` shape model (`app/core/shape_models.py`, `app/core/model_parameters.py`, `app/ui/help_texts.py`) with derived `amphiphilicity_fa`, `xi_over_d`, and `q_peak` metrics.

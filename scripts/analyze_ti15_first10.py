@@ -10,7 +10,6 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
-import math
 import shutil
 import sys
 import tempfile
@@ -29,13 +28,13 @@ PROJECT_DIR = Path(__file__).resolve().parents[1]
 if str(PROJECT_DIR) not in sys.path:
     sys.path.insert(0, str(PROJECT_DIR))
 
-from app.core.auto_batch import run_auto_batch
-from app.core.auto_batch_schema import (
+from app.core.auto_batch import run_auto_batch  # noqa: E402
+from app.core.auto_batch_schema import (  # noqa: E402
     DEFAULT_EFFECTIVE_Q_RANGE,
     AnalysisStatus,
     AutoBatchConfig,
 )
-from app.core.result_package import export_details_archive, export_result_package
+from app.core.result_package import export_details_archive, export_result_package  # noqa: E402
 
 
 DEFAULT_INPUT = Path(
@@ -322,7 +321,6 @@ def write_report(
     parameters: pd.DataFrame,
     integrity_ok: bool,
 ) -> None:
-    accepted = parameters[parameters["accepted"]]
     effective_q_low, effective_q_high = effective_q_range_from_run(run)
     status_counts = parameters.drop_duplicates(["frame", "analysis_type"])["analysis_status"].value_counts()
     reporting_counts = parameters.drop_duplicates(["frame", "analysis_type"])["reporting_status"].fillna("not_evaluated").value_counts()

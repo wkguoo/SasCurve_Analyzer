@@ -23,9 +23,17 @@ def validate_curve(
     if q_nan:
         issues.append(ValidationIssue("q_nan", "warning", "q contains NaN values.", q_nan))
 
+    q_inf = int(np.isinf(q).sum())
+    if q_inf:
+        issues.append(ValidationIssue("q_inf", "warning", "q contains infinite values.", q_inf))
+
     i_nan = int(np.isnan(intensity).sum())
     if i_nan:
         issues.append(ValidationIssue("intensity_nan", "warning", "I(q) contains NaN values.", i_nan))
+
+    i_inf = int(np.isinf(intensity).sum())
+    if i_inf:
+        issues.append(ValidationIssue("intensity_inf", "warning", "I(q) contains infinite values.", i_inf))
 
     finite_q = q[np.isfinite(q)]
     if finite_q.size > 1 and not np.all(np.diff(finite_q) > 0):
@@ -79,6 +87,9 @@ def validate_curve(
         error_nan = int(np.isnan(error).sum())
         if error_nan:
             issues.append(ValidationIssue("error_nan", "warning", "error contains NaN values.", error_nan))
+        error_inf = int(np.isinf(error).sum())
+        if error_inf:
+            issues.append(ValidationIssue("error_inf", "warning", "error contains infinite values.", error_inf))
         error_negative = int(np.sum(error < 0))
         if error_negative:
             issues.append(ValidationIssue("error_negative", "warning", "error contains negative values.", error_negative))

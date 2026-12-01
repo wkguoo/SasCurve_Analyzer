@@ -28,6 +28,7 @@ HEADLESS_TESTS = (
     "tests/test_analysis_runner.py", "tests/test_io.py", "tests/test_import_preview.py",
     "tests/test_table_cache.py", "tests/test_test_selection.py",
     "tests/test_saxs_input_contract.py", "tests/test_result_package.py",
+    "tests/test_interop_contracts.py", "tests/test_spinodal_analysis.py",
 )
 DOC_FILES = {"AGENTS.md", "README.md", "CHANGELOG.md", "LICENSE"}
 

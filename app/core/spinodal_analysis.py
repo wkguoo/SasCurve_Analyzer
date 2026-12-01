@@ -17,14 +17,39 @@ from app.core.analysis_schema import (
 from app.core.data_model import AnalysisResult, CurveData
 from app.core.reliability import reliability_from_checks, validity_check, warning_messages_from_checks
 from app.core.transforms import normalize_q_unit
+from app.core.unit_checks import is_cm_inv_intensity_unit
 
 
 def _finite_scalar(value: Any) -> float | None:
+    if isinstance(value, (bool, np.bool_)):
+        return None
     try:
         numeric = float(value)
     except (TypeError, ValueError, OverflowError):
         return None
     return numeric if math.isfinite(numeric) else None
+
+
+def _safe_exp(value: float) -> float | None:
+    if not math.isfinite(value) or value > 700.0:
+        return None
+    try:
+        out = math.exp(value)
+    except OverflowError:
+        return None
+    return out if math.isfinite(out) else None
+
+
+def _collapse_duplicate_q(q: np.ndarray, intensity: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    if q.size <= 1:
+        return q, intensity
+    unique_q, inverse = np.unique(q, return_inverse=True)
+    if unique_q.size == q.size:
+        return q, intensity
+    collapsed = np.empty(unique_q.shape, dtype=float)
+    for idx in range(unique_q.size):
+        collapsed[idx] = float(np.mean(intensity[inverse == idx]))
+    return unique_q, collapsed
 
 
 def _length_unit(q_unit: str) -> str:
@@ -139,11 +164,15 @@ def fit_teubner_strey_1d(
     q_pk_obs = float(q_sel[idx_pk])
     I_pk_obs = float(I_sel[idx_pk])
     d_lo = max(2.0 * math.pi / float(q_sel[-1]) * 0.5, 1e-4)
-    d_hi = min(2.0 * math.pi / float(q_sel[0]) * 5.0, 1e5)
+    d_hi = max(min(2.0 * math.pi / float(q_sel[0]) * 5.0, 1e5), d_lo * 10.0)
     xi_lo = max(0.05 / float(q_sel[-1]), 1e-4)
-    xi_hi = min(200.0 / max(q_pk_obs, float(q_sel[0])), 1e5)
+    xi_hi = max(min(200.0 / max(q_pk_obs, float(q_sel[0])), 1e5), xi_lo * 10.0)
 
-    bg_cap = float(np.percentile(I_sel, 25)) if fit_background else 0.0
+    ln_i_pk = math.log(max(I_pk_obs, 1e-300))
+    log_sc_lo = min(-35.0, ln_i_pk - 20.0)
+    log_sc_hi = max(35.0, ln_i_pk + 20.0)
+
+    bg_cap = max(float(np.percentile(I_sel, 25)) * 1.1, float(np.min(I_sel)) * 1.05) if fit_background else 0.0
     bg_hi = max(bg_cap, 1e-9) if fit_background else 1e-12
 
     ln_I_obs = np.log(I_sel)
@@ -154,31 +183,41 @@ def fit_teubner_strey_1d(
     best_cost = float("inf")
 
     def _eval(p: np.ndarray, qv: np.ndarray) -> np.ndarray:
-        sc = math.exp(float(p[0]))
+        sc = math.exp(float(np.clip(p[0], -700.0, 700.0)))
         k2 = (2.0 * math.pi / float(p[1])) ** 2
         inv_xi2 = 1.0 / (float(p[2]) ** 2)
         a2 = (k2 + inv_xi2) ** 2
-        c1 = 2.0 * (inv_xi2 - k2)
         bkg = float(p[3]) if fit_background else 0.0
-        denom = np.maximum(a2 + c1 * (qv ** 2) + (qv ** 4), 1e-30)
+        denom = np.maximum(((qv ** 2) - k2 + inv_xi2) ** 2 + 4.0 * k2 * inv_xi2, 1e-30)
         return sc * (a2 / denom) + bkg
 
+    d_seed_lo = d_lo * 1.05
+    d_seed_hi = d_hi * 0.95
+    if d_seed_lo >= d_seed_hi:
+        d_seed_lo, d_seed_hi = d_lo, d_hi
+    xi_seed_lo = xi_lo * 1.05
+    xi_seed_hi = xi_hi * 0.95
+    if xi_seed_lo >= xi_seed_hi:
+        xi_seed_lo, xi_seed_hi = xi_lo, xi_hi
+
     for k0 in k_seeds:
-        d0 = float(np.clip(2.0 * math.pi / max(k0, 1e-8), d_lo * 1.05, d_hi * 0.95))
+        d0 = float(np.clip(2.0 * math.pi / max(k0, 1e-8), d_seed_lo, d_seed_hi))
         for xm in xi_mults:
-            xi0 = float(np.clip(xm * d0 / (2.0 * math.pi), xi_lo * 1.05, xi_hi * 0.95))
+            xi0 = float(np.clip(xm * d0 / (2.0 * math.pi), xi_seed_lo, xi_seed_hi))
             k2_0 = (2.0 * math.pi / d0) ** 2
             ix2_0 = 1.0 / (xi0 ** 2)
             fa0 = (ix2_0 - k2_0) / (ix2_0 + k2_0)
-            sc0 = max(I_pk_obs * max(1.0 - fa0 ** 2, 0.05), 1e-12)
+            sc0 = max(I_pk_obs * max(1.0 - fa0 ** 2, 0.05), 1e-300)
+            log_sc0 = float(np.clip(math.log(sc0), log_sc_lo + 1e-6, log_sc_hi - 1e-6))
             if fit_background:
-                p0 = np.array([math.log(sc0), d0, xi0, min(0.1 * bg_hi, bg_hi * 0.5)], dtype=float)
-                lo = np.array([-35.0, d_lo, xi_lo, 0.0], dtype=float)
-                hi = np.array([35.0, d_hi, xi_hi, bg_hi], dtype=float)
+                p0 = np.array([log_sc0, d0, xi0, min(0.1 * bg_hi, bg_hi * 0.5)], dtype=float)
+                lo = np.array([log_sc_lo, d_lo, xi_lo, 0.0], dtype=float)
+                hi = np.array([log_sc_hi, d_hi, xi_hi, bg_hi], dtype=float)
             else:
-                p0 = np.array([math.log(sc0), d0, xi0], dtype=float)
-                lo = np.array([-35.0, d_lo, xi_lo], dtype=float)
-                hi = np.array([35.0, d_hi, xi_hi], dtype=float)
+                p0 = np.array([log_sc0, d0, xi0], dtype=float)
+                lo = np.array([log_sc_lo, d_lo, xi_lo], dtype=float)
+                hi = np.array([log_sc_hi, d_hi, xi_hi], dtype=float)
+            p0 = np.clip(p0, lo, hi)
             try:
                 res = least_squares(
                     lambda p: np.log(np.maximum(_eval(p, q_sel), 1e-30)) - ln_I_obs,
@@ -217,7 +256,7 @@ def fit_teubner_strey_1d(
             curve=curve,
             analysis_type="teubner_strey_1d",
             q_range=eff_range,
-            parameters={"fit_background": bool(fit_background)},
+            parameters={"fit_background": bool(fit_background), "background_subtracted": bool(background_subtracted)},
             results=results,
             warnings=warning_messages_from_checks(checks),
         )
@@ -231,7 +270,7 @@ def fit_teubner_strey_1d(
 
     d_ts = float(best_fit.x[1])
     xi_ts = float(best_fit.x[2])
-    scale_val = math.exp(float(best_fit.x[0]))
+    scale_val = _safe_exp(float(best_fit.x[0]))
     bkg_val = float(best_fit.x[3]) if fit_background else 0.0
     k2_f = (2.0 * math.pi / d_ts) ** 2
     ix2_f = 1.0 / (xi_ts ** 2)
@@ -240,10 +279,10 @@ def fit_teubner_strey_1d(
     regime = classify_lifshitz_regime(fa)
 
     at_bound = (
-        abs(d_ts - d_lo) <= 1e-4 * max(d_lo, 1.0)
-        or abs(d_ts - d_hi) <= 1e-4 * max(d_hi, 1.0)
-        or abs(xi_ts - xi_lo) <= 1e-4 * max(xi_lo, 1.0)
-        or abs(xi_ts - xi_hi) <= 1e-4 * max(xi_hi, 1.0)
+        abs(d_ts - d_lo) <= 1e-4 * max(abs(d_lo), 1e-12)
+        or abs(d_ts - d_hi) <= 1e-4 * max(abs(d_hi), 1e-12)
+        or abs(xi_ts - xi_lo) <= 1e-4 * max(abs(xi_lo), 1e-12)
+        or abs(xi_ts - xi_hi) <= 1e-4 * max(abs(xi_hi), 1e-12)
     )
     assumptions = ["two_phase_required", "teubner_strey_bicontinuous_assumption"]
     if not background_subtracted:
@@ -368,6 +407,8 @@ def spinodal_interface_and_topology(
 
     if porod_q_range is not None:
         plo, phi_q = float(porod_q_range[0]), float(porod_q_range[1])
+        if not (math.isfinite(plo) and math.isfinite(phi_q)) or plo > phi_q:
+            raise ValueError("porod_q_range must contain finite bounds with q_min <= q_max.")
         tail_mask = (q_sel >= plo) & (q_sel <= phi_q) & (I_pos > 0.0)
     else:
         q_ref = q_pk_val if q_pk_val is not None else (q1_val if q1_val is not None else float(q_sel[n_pts // 3]))
@@ -399,11 +440,11 @@ def spinodal_interface_and_topology(
         sse_r = float(np.sum((y_r - yh_r) ** 2))
         sst_r = float(np.sum((y_r - float(np.mean(y_r))) ** 2))
         ruland_r2 = _finite_scalar(1.0 - sse_r / sst_r) if sst_r > 1e-30 else 0.0
-        if sl_r < 0.0 and (ruland_r2 or 0.0) >= 0.70 and math.isfinite(math.exp(min(icp_r, 500.0))):
+        K_ruland = _safe_exp(float(icp_r))
+        if sl_r < 0.0 and (ruland_r2 or 0.0) >= 0.70 and K_ruland is not None:
             sigma_int = _finite_scalar(math.sqrt(-sl_r))
-            K_ruland = _finite_scalar(math.exp(icp_r))
             # Use Ruland intercept K only when Porod regime has mild diffuse damping; guard wild extrapolations
-            K_porod = K_ruland if (K_ruland is not None and 0.2 * K_med <= K_ruland <= 15.0 * K_med) else _finite_scalar(K_med)
+            K_porod = K_ruland if (0.2 * K_med <= K_ruland <= 15.0 * K_med) else _finite_scalar(K_med)
         else:
             sigma_int = 0.0 if sl_r >= 0.0 else _finite_scalar(math.sqrt(max(-sl_r, 0.0)))
             K_porod = _finite_scalar(K_med)
@@ -421,10 +462,11 @@ def spinodal_interface_and_topology(
             if q_pk_val is not None:
                 qm_lP = _finite_scalar(q_pk_val * l_P)
 
-    # Strictly gated model-free RMS SLD fluctuation (requires both calibrated cm^-1 & background subtraction)
+    # Strictly gated model-free RMS SLD fluctuation (requires calibrated cm^-1 & background subtraction)
+    intensity_is_cm_inv = is_cm_inv_intensity_unit(curve.intensity_unit)
     sigma_rho: float | None = None
     Q_A_inv3: float | None = None
-    if absolute_intensity is True and background_subtracted is True and Q_win is not None:
+    if absolute_intensity is True and background_subtracted is True and intensity_is_cm_inv and Q_win is not None:
         try:
             q_canon = normalize_q_unit(curve.q_unit)
             scale_q_to_A_inv = 0.1 if q_canon == "nm^-1" else 1.0
@@ -437,13 +479,13 @@ def spinodal_interface_and_topology(
     assumptions = ["two_phase_sharp_or_diffuse_interface_model"]
     if background_subtracted is not True:
         assumptions.append("background_subtracted_not_verified")
-    if absolute_intensity is not True:
+    if absolute_intensity is not True or not intensity_is_cm_inv:
         assumptions.append("absolute_intensity_required_for_sigma_rho")
     checks = [
         validity_check("positive_invariant", Q_win is not None and Q_win > 0.0, severity="error", message="Q_win must be positive.", value=Q_win),
         validity_check("porod_constant_positive", K_porod is not None and K_porod > 0.0, severity="warning", message="Positive high-q Porod K could not be determined.", value=K_porod),
         validity_check("background_subtracted", background_subtracted is True, severity="warning", message="Chord length l_P and sigma_rho assume high-q flat background is removed."),
-        validity_check("absolute_intensity", absolute_intensity is True, severity="warning", message="Model-free sigma_rho requires absolute intensity calibration in cm^-1."),
+        validity_check("absolute_intensity", absolute_intensity is True and intensity_is_cm_inv, severity="warning", message="Model-free sigma_rho requires absolute intensity calibration in cm^-1."),
     ]
     label, score = reliability_from_checks(checks, assumptions=assumptions)
 
@@ -493,14 +535,15 @@ def analyze_spinodal_sequence(
     subtract_highq_offset: bool = True,
     highq_offset_fraction: float = 0.12,
     absolute_intensity: bool = False,
+    background_subtracted: bool | None = None,
     run_teubner_strey: bool = True,
 ) -> dict[str, Any]:
     """Analyze an in-situ spinodal sequence via excess scattering ``Delta I = I(t) - I_ref``.
 
     Does not mutate input ``CurveData`` objects. Extracts single-observable consistent
     kinetics ``q1(t), q_peak(t), I_peak(t), Q_ex(t), l_P(t), sigma_int(t)``, joint
-    exponents ``(a, b, c, b/a)``, LMK/Furukawa dynamical scaling collapse, and early-frame
-    Cahn-Hilliard-Cook dispersion linearity test.
+    exponents ``(a, b, c, b/a)``, optional per-frame Teubner-Strey fits, and
+    LMK/Furukawa dynamical scaling collapse.
     """
     n_curves = len(curves)
     if n_curves < 3:
@@ -510,6 +553,13 @@ def analyze_spinodal_sequence(
             "n_curves": n_curves,
             "frames": [],
         }
+    offset_frac = _finite_scalar(highq_offset_fraction)
+    if offset_frac is None or not (0.0 < offset_frac <= 1.0):
+        raise ValueError("highq_offset_fraction must be finite and in (0, 1].")
+    if q_range is not None:
+        qr_lo, qr_hi = _finite_scalar(q_range[0]), _finite_scalar(q_range[1])
+        if qr_lo is None or qr_hi is None or qr_lo >= qr_hi:
+            raise ValueError("q_range must contain finite bounds with q_min < q_max.")
 
     try:
         q_units = [normalize_q_unit(c.q_unit) for c in curves]
@@ -543,8 +593,23 @@ def analyze_spinodal_sequence(
         Ia = np.asarray(c.intensity, dtype=float)
         m = np.isfinite(qa) & np.isfinite(Ia) & (qa > 0.0)
         qs, Is = qa[m], Ia[m]
+        if qs.size < 2:
+            return {
+                "status": "unavailable",
+                "reason": "insufficient_valid_q_points",
+                "n_curves": n_curves,
+                "frames": [],
+            }
         so = np.argsort(qs, kind="stable")
-        clean_pairs.append((qs[so], Is[so]))
+        qs_u, Is_u = _collapse_duplicate_q(qs[so], Is[so])
+        if qs_u.size < 2:
+            return {
+                "status": "unavailable",
+                "reason": "insufficient_valid_q_points",
+                "n_curves": n_curves,
+                "frames": [],
+            }
+        clean_pairs.append((qs_u, Is_u))
 
     common_lo = max(float(qp[0][0]) for qp in clean_pairs)
     common_hi = min(float(qp[0][-1]) for qp in clean_pairs)
@@ -570,11 +635,17 @@ def analyze_spinodal_sequence(
         raise ValueError("reference_mode must be 'first' or 'none'")
 
     delta_mat = I_mat - I_ref[None, :]
-    n_tail = max(4, int(round(float(highq_offset_fraction) * q_grid.size)))
+    n_tail = max(4, int(round(offset_frac * q_grid.size)))
     offsets = np.zeros(n_curves, dtype=float)
     if subtract_highq_offset:
         offsets = np.median(delta_mat[:, -n_tail:], axis=1)
         delta_mat = delta_mat - offsets[:, None]
+
+    bg_sub_effective = (
+        bool(background_subtracted)
+        if background_subtracted is not None
+        else bool(ref_mode == "first" or subtract_highq_offset)
+    )
 
     # Per-frame spinodal topology + TS
     frame_rows: list[dict[str, Any]] = []
@@ -591,7 +662,7 @@ def analyze_spinodal_sequence(
         topo = spinodal_interface_and_topology(
             diff_curve,
             (float(q_grid[0]), float(q_grid[-1])),
-            background_subtracted=True,
+            background_subtracted=bg_sub_effective,
             absolute_intensity=absolute_intensity,
         )
         tr = topo.results
@@ -601,7 +672,7 @@ def analyze_spinodal_sequence(
                 diff_curve,
                 (float(q_grid[0]), float(q_grid[-1])),
                 fit_background=True,
-                background_subtracted=True,
+                background_subtracted=bg_sub_effective,
             ).results
             ts_data = {
                 "d_ts": ts_res.get("d_ts"),
@@ -651,7 +722,8 @@ def analyze_spinodal_sequence(
     if int(np.count_nonzero(exp_mask)) >= 3 and int(np.unique(t_sub[exp_mask]).size) >= 3:
         lx = np.log(t_sub[exp_mask])
         a_val = float(-np.polyfit(lx, np.log(q_use_arr[exp_mask]), 1)[0])
-        a_q1 = float(-np.polyfit(lx, np.log(q1_sub[exp_mask]), 1)[0]) if np.all(q1_sub[exp_mask] > 0.0) else a_val
+        q1_valid = np.all(np.isfinite(q1_sub[exp_mask]) & (q1_sub[exp_mask] > 0.0))
+        a_q1 = _finite_scalar(-np.polyfit(lx, np.log(q1_sub[exp_mask]), 1)[0]) if q1_valid else None
         b_val = float(np.polyfit(lx, np.log(I_use_arr[exp_mask]), 1)[0])
         c_val = float(np.polyfit(lx, np.log(Q_sub[exp_mask]), 1)[0])
         ba_val = _finite_scalar(b_val / a_val) if abs(a_val) > 0.015 else None
@@ -659,7 +731,7 @@ def analyze_spinodal_sequence(
             "status": "estimated",
             "n_points": int(np.count_nonzero(exp_mask)),
             "a": _finite_scalar(a_val),
-            "a_q1": _finite_scalar(a_q1),
+            "a_q1": a_q1,
             "b": _finite_scalar(b_val),
             "c": _finite_scalar(c_val),
             "ba_ratio": ba_val,

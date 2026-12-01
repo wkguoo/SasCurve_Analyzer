@@ -3,15 +3,39 @@ from __future__ import annotations
 from app.core.data_model import CurveData, utc_now_iso
 
 
-ANGSTROM_ALIASES = {"A^-1", "Å^-1", "1/A", "1/Å", "angstrom^-1"}
-NM_ALIASES = {"nm^-1", "1/nm"}
+ANGSTROM_ALIASES = {
+    "A^-1",
+    "A-1",
+    "A⁻¹",
+    "Å^-1",
+    "Å-1",
+    "Å⁻¹",
+    "1/A",
+    "1/Å",
+    "A_inv",
+    "inv_A",
+    "angstrom^-1",
+    "angstrom-1",
+    "1/angstrom",
+}
+NM_ALIASES = {
+    "nm^-1",
+    "nm-1",
+    "nm⁻¹",
+    "1/nm",
+    "nm_inv",
+    "inv_nm",
+}
+_ANGSTROM_ALIASES_LOWER = {alias.casefold() for alias in ANGSTROM_ALIASES}
+_NM_ALIASES_LOWER = {alias.casefold() for alias in NM_ALIASES}
 
 
 def normalize_q_unit(unit: str) -> str:
-    cleaned = unit.strip()
-    if cleaned in ANGSTROM_ALIASES:
+    cleaned = "".join(str(unit).strip().split())
+    lowered = cleaned.casefold()
+    if cleaned in ANGSTROM_ALIASES or lowered in _ANGSTROM_ALIASES_LOWER:
         return "A^-1"
-    if cleaned in NM_ALIASES:
+    if cleaned in NM_ALIASES or lowered in _NM_ALIASES_LOWER:
         return "nm^-1"
     raise ValueError(f"Unsupported q unit: {unit}")
 

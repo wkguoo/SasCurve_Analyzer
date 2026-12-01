@@ -16,8 +16,13 @@ from app.core.report import generate_markdown_report
 def test_curve_csv_export(tmp_path) -> None:
     curve = CurveData.create(name="curve", q=[0.1, 0.2], intensity=[10, 20], error=[1, 2])
     path = export_curve_csv(curve, tmp_path / "curve.csv")
-    df = pd.read_csv(path)
+    df = pd.read_csv(path, comment="#")
     assert list(df.columns) == ["q", "I", "error"]
+    text = path.read_text(encoding="utf-8")
+    assert "# q_unit: A^-1" in text
+    assert "# intensity_unit: a.u." in text
+    assert "# uncertainty_kind: measurement" in text
+    assert "# intensity_state:" not in text
 
 
 def test_analysis_json_export(tmp_path) -> None:

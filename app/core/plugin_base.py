@@ -53,7 +53,14 @@ class FunctionAnalysisPlugin(AnalysisPlugin):
         self.warnings = []
 
     def run(self, curve: CurveData, parameters: dict) -> AnalysisResult:
-        q_range = parameters.get("q_range", (float(curve.q.min()), float(curve.q.max())))
+        q_range = parameters.get("q_range")
+        if q_range is None:
+            from app.core.array_utils import finite_q_bounds
+
+            bounds = finite_q_bounds(curve)
+            if bounds is None:
+                raise ValueError(f"Curve '{curve.name}' contains no finite q values.")
+            q_range = bounds
         call_parameters = {key: value for key, value in parameters.items() if key != "q_range"}
         return self.function(curve, q_range, **call_parameters)
 
