@@ -144,8 +144,9 @@ def teubner_strey_model(
     k2 = (2.0 * np.pi / d_val) ** 2
     inv_xi2 = 1.0 / (xi_val ** 2)
     a2 = (k2 + inv_xi2) ** 2
-    c1 = 2.0 * (inv_xi2 - k2)
-    denom = np.maximum(a2 + c1 * (q_arr ** 2) + (q_arr ** 4), 1e-30)
+    # Sum-of-squares identity: a2 + 2*(inv_xi2 - k2)*q^2 + q^4 = (q^2 - k2 + inv_xi2)^2 + 4*k2*inv_xi2.
+    # Avoids catastrophic cancellation near q ~ 2*pi/d when xi >> d.
+    denom = np.maximum(((q_arr ** 2) - k2 + inv_xi2) ** 2 + 4.0 * k2 * inv_xi2, 1e-30)
     return scale * (a2 / denom) + background
 
 

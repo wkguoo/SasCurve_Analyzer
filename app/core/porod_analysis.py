@@ -9,6 +9,8 @@ from app.core.analysis_schema import RESULT_GROUP_POROD, merge_standard_metadata
 from app.core.data_model import AnalysisResult, CurveData
 from app.core.model_free import power_law_analysis
 from app.core.reliability import reliability_from_checks, validity_check, warning_messages_from_checks
+from app.core.transforms import normalize_q_unit
+from app.core.unit_checks import contrast_to_a_inv2, porod_kp_to_a_inv5_factor
 
 
 def _finite_scalar(value) -> float | None:
@@ -158,6 +160,7 @@ def porod_deep_analysis(
     q_range: tuple[float, float],
     *,
     contrast: float | None = None,
+    contrast_unit: str | None = None,
     volume_fraction: float | None = None,
     absolute_intensity: bool = False,
     two_phase_confirmed: bool = False,
@@ -179,7 +182,6 @@ def porod_deep_analysis(
         selected_q4i = selected_q**4 * selected_intensity
     finite_q4i_mask = np.isfinite(selected_q4i)
     q = selected_q[finite_q4i_mask]
-    intensity = selected_intensity[finite_q4i_mask]
     q4i = selected_q4i[finite_q4i_mask]
     selected_stats = _finite_statistics(q4i)
     plateau_mean = selected_stats["mean"]
@@ -208,6 +210,31 @@ def porod_deep_analysis(
     power = power_law_analysis(curve, q_range, min_points=5) if q.size >= 5 else None
     alpha = None if power is None else _finite_scalar(power.results.get("alpha"))
     contrast_value, contrast_denominator, contrast_reason = _normalized_contrast(contrast)
+    contrast_unit_canonical: str | None = None
+    contrast_a_inv2: float | None = None
+    kp_to_a_inv5: float | None = None
+    specific_surface_unit: str | None = None
+    specific_surface_a_inv: float | None = None
+    specific_surface_cm_inv: float | None = None
+    if contrast_unit is not None and contrast_value is not None:
+        converted_contrast, contrast_unit_canonical, unit_err = contrast_to_a_inv2(contrast_value, contrast_unit)
+        if unit_err is not None:
+            contrast_reason = unit_err
+            contrast_denominator = None
+        else:
+            kp_to_a_inv5, kp_err = porod_kp_to_a_inv5_factor(curve.q_unit, curve.intensity_unit)
+            if kp_err is not None:
+                contrast_reason = kp_err
+                contrast_denominator = None
+            else:
+                contrast_a_inv2 = converted_contrast
+                with np.errstate(over="ignore", under="ignore", invalid="ignore"):
+                    denom_a = 2.0 * math.pi * (contrast_a_inv2**2)
+                if not math.isfinite(denom_a) or denom_a <= 0.0:
+                    contrast_reason = "contrast_denominator_is_not_finite_and_positive"
+                    contrast_denominator = None
+                else:
+                    contrast_denominator = float(denom_a)
     absolute_intensity_confirmed = absolute_intensity is True
     two_phase_is_confirmed = two_phase_confirmed is True
     specific_surface_candidate = None
@@ -221,14 +248,28 @@ def porod_deep_analysis(
         and candidate_valid
         and porod_like_alpha
     ):
-        surface_value = _finite_scalar(candidate_stats["mean"] / contrast_denominator)
-        if surface_value is not None and surface_value > 0.0:
-            interface_area_density_candidate = surface_value
-            specific_surface_candidate = surface_value
+        if contrast_unit is not None and contrast_a_inv2 is not None and kp_to_a_inv5 is not None:
+            kp_a_inv5 = _finite_scalar(candidate_stats["mean"] * kp_to_a_inv5)
+            sv_a = None if kp_a_inv5 is None else _finite_scalar(kp_a_inv5 / contrast_denominator)
+            if sv_a is not None and sv_a > 0.0:
+                q_canon = normalize_q_unit(curve.q_unit)
+                sv_curve = _finite_scalar(sv_a * (10.0 if q_canon == "nm^-1" else 1.0))
+                sv_cm = _finite_scalar(sv_a * 1.0e8)
+                specific_surface_a_inv = sv_a
+                specific_surface_cm_inv = sv_cm
+                specific_surface_unit = q_canon
+                if sv_curve is not None and sv_curve > 0.0:
+                    interface_area_density_candidate = sv_curve
+                    specific_surface_candidate = sv_curve
+        else:
+            surface_value = _finite_scalar(candidate_stats["mean"] / contrast_denominator)
+            if surface_value is not None and surface_value > 0.0:
+                interface_area_density_candidate = surface_value
+                specific_surface_candidate = surface_value
     assumptions = []
     if not absolute_intensity_confirmed:
         assumptions.append("absolute_intensity_required")
-    if contrast_value is None:
+    if contrast_value is None or contrast_denominator is None:
         assumptions.append("contrast_required")
     if not two_phase_is_confirmed:
         assumptions.append("two_phase_required")
@@ -240,7 +281,7 @@ def porod_deep_analysis(
         validity_check("contiguous_plateau_candidate", candidate_valid, severity="warning", message="A positive, stable contiguous q\u2074I(q) plateau candidate is required for absolute surface estimates.", value=candidate_stats["cv"], threshold=0.2),
         validity_check("porod_alpha_near_4", porod_like_alpha, severity="warning", message="Fitted high-q exponent is not close to Porod q^-4.", value=alpha, threshold="4 +/- 0.4"),
         validity_check("absolute_intensity", absolute_intensity_confirmed, severity="warning", message="Absolute intensity is required for absolute surface estimates."),
-        validity_check("contrast_supplied", contrast_value is not None, severity="warning", message="Contrast is required for absolute surface estimates."),
+        validity_check("contrast_supplied", contrast_value is not None and contrast_denominator is not None, severity="warning", message="Contrast is required for absolute surface estimates."),
         validity_check("two_phase_confirmed", two_phase_is_confirmed, severity="warning", message="Explicit two-phase confirmation is required for absolute surface estimates."),
     ]
     label, score = reliability_from_checks(checks, assumptions=assumptions)
@@ -288,7 +329,12 @@ def porod_deep_analysis(
         "power_law_alpha": alpha,
         "specific_surface_candidate": specific_surface_candidate,
         "interface_area_density_candidate": interface_area_density_candidate,
+        "specific_surface_unit": specific_surface_unit,
+        "specific_surface_A_inv": specific_surface_a_inv,
+        "specific_surface_cm_inv": specific_surface_cm_inv,
         "contrast": contrast_value,
+        "contrast_unit": contrast_unit_canonical or contrast_unit,
+        "contrast_A_inv2": contrast_a_inv2,
         "contrast_validity_reason": contrast_reason,
         "volume_fraction": _finite_scalar(volume_fraction),
         "absolute_intensity": absolute_intensity_confirmed,
@@ -313,6 +359,7 @@ def porod_deep_analysis(
         q_range=q_range,
         parameters={
             "contrast": contrast_value,
+            "contrast_unit": contrast_unit_canonical or contrast_unit,
             "contrast_validity_reason": contrast_reason,
             "volume_fraction": _finite_scalar(volume_fraction),
             "absolute_intensity": absolute_intensity_confirmed,

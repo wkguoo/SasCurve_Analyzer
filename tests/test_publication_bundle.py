@@ -455,7 +455,7 @@ def test_shape_bound_hit_and_uncertainty_fields_are_preserved_and_gate_reliable_
     assert radius["ci95_low"] == pytest.approx(7.2)
     assert radius["ci95_high"] == pytest.approx(8.8)
     assert bool(radius["bound_hit"])
-    assert radius["reliable_reportable"] == False
+    assert not bool(radius["reliable_reportable"])
     assert radius["reliability_gate_reason"] == "parameter_bound_hit"
     assert "upper bound" in radius["invalid_reason"]
     model = pd.read_csv(target / "data" / "model_parameter_records.csv").iloc[0]

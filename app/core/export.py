@@ -8,7 +8,7 @@ from typing import Any
 import numpy as np
 import pandas as pd
 
-from app.core.array_utils import sort_arrays_by_q
+from app.core.array_utils import finite_q_bounds, sort_arrays_by_q
 from app.core.data_model import AnalysisResult, ComparisonResult, CurveData, utc_now_iso
 from app.core.derived_data import build_curve_derived_table
 from app.core.plotting import create_curve_figure
@@ -90,13 +90,49 @@ def _json_default(value: Any):
     return str(value)
 
 
-def export_curve_csv(curve: CurveData, path: str | Path) -> Path:
+def _single_line_header_value(value: Any) -> str:
+    return " ".join(str(value).splitlines()).strip()
+
+
+def export_curve_csv(
+    curve: CurveData,
+    path: str | Path,
+    *,
+    include_metadata_header: bool = True,
+) -> Path:
     target = Path(path)
     target.parent.mkdir(parents=True, exist_ok=True)
     data = {"q": curve.q, "I": curve.intensity}
     if curve.error is not None:
         data["error"] = curve.error
-    pd.DataFrame(data).to_csv(target, index=False)
+    csv_body = pd.DataFrame(data).to_csv(
+        index=False,
+        na_rep="NaN",
+        float_format="%.17g",
+        lineterminator="\n",
+    )
+    if not include_metadata_header:
+        target.write_text(csv_body, encoding="utf-8")
+        return target
+
+    metadata = curve.metadata or {}
+    uncertainty_kind = metadata.get("uncertainty_kind")
+    if not uncertainty_kind:
+        uncertainty_kind = "measurement" if curve.error is not None else "missing"
+    header_lines = [
+        "# SasCurve_Analyzer 1D SAS profile",
+        f"# curve_name: {_single_line_header_value(curve.name)}",
+        f"# q_unit: {_single_line_header_value(curve.q_unit)}",
+        f"# intensity_unit: {_single_line_header_value(curve.intensity_unit)}",
+        f"# uncertainty_kind: {_single_line_header_value(uncertainty_kind)}",
+    ]
+    for key in ("intensity_state", "source_sha256", "corrections_applied", "do_not_repeat"):
+        value = metadata.get(key)
+        if value is not None:
+            cleaned = _single_line_header_value(value)
+            if cleaned:
+                header_lines.append(f"# {key}: {cleaned}")
+    target.write_text("\n".join(header_lines) + "\n" + csv_body, encoding="utf-8")
     return target
 
 
@@ -443,6 +479,10 @@ def build_feature_table(curves: list[CurveData], analyses: list[AnalysisResult])
         by_curve.setdefault(result.curve_id, []).append(result)
 
     for curve in curves:
+        q_bounds = finite_q_bounds(curve)
+        finite_i = curve.intensity[np.isfinite(curve.intensity)]
+        i_min = float(np.min(finite_i)) if finite_i.size else None
+        i_max = float(np.max(finite_i)) if finite_i.size else None
         row: dict[str, Any] = {
             "curve_id": curve.curve_id,
             "name": curve.name,
@@ -450,12 +490,12 @@ def build_feature_table(curves: list[CurveData], analyses: list[AnalysisResult])
             "intensity_unit": curve.intensity_unit,
             "length_unit": _length_unit_for_curve(curve),
             "Q_unit": _invariant_unit_for_curve(curve),
-            "q_min": float(curve.q.min()) if curve.q.size else None,
-            "q_max": float(curve.q.max()) if curve.q.size else None,
-            "I_min": float(curve.intensity.min()) if curve.intensity.size else None,
-            "I_max": float(curve.intensity.max()) if curve.intensity.size else None,
+            "q_min": None if q_bounds is None else q_bounds[0],
+            "q_max": None if q_bounds is None else q_bounds[1],
+            "I_min": i_min,
+            "I_max": i_max,
             "data_points": int(curve.q.size),
-            "dynamic_range": float(curve.intensity.max() / curve.intensity.min()) if curve.intensity.size and curve.intensity.min() > 0 else None,
+            "dynamic_range": float(i_max / i_min) if i_min is not None and i_max is not None and i_min > 0 else None,
         }
         for result in by_curve.get(curve.curve_id, []):
             prefix = result.analysis_type

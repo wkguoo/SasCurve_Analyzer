@@ -64,7 +64,12 @@ def run_deep_analysis(curve: CurveData, options: DeepAnalysisOptions | dict | No
 
     q_range = opts.q_range
     if q_range is None:
-        q_range = (float(np.nanmin(curve.q)), float(np.nanmax(curve.q)))
+        from app.core.array_utils import finite_q_bounds
+
+        bounds = finite_q_bounds(curve)
+        if bounds is None:
+            raise ValueError("Curve contains no finite q values for deep analysis.")
+        q_range = bounds
     results: list[AnalysisResult] = [run_deep_scan(curve, q_range, max_candidates=opts.max_candidates)]
 
     if opts.run_fractal and opts.sample_type in {"unknown", "fractal", "two_phase", "particle", "polymer"}:

@@ -5,7 +5,6 @@ from typing import Iterable
 import numpy as np
 from matplotlib.figure import Figure
 
-from app.core.array_utils import sort_arrays_by_q
 from app.core.data_model import CurveData
 from app.core.derived_data import build_curve_derived_table
 from app.core.feature_extraction import detect_peaks

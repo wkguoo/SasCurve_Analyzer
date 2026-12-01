@@ -236,6 +236,16 @@ MODEL_CATALOG: dict[str, ModelCatalogEntry] = {
         "Harmonic-looking peaks do not automatically identify phase or morphology.",
         "descriptive",
     ),
+    "teubner_strey_model": ModelCatalogEntry(
+        "teubner_strey_model",
+        "Teubner-Strey bicontinuous model",
+        "I(q) = scale \u00b7 a\u2082 / [(q\u00b2 - k\u00b2 + \u03be\u207b\u00b2)\u00b2 + 4k\u00b2\u03be\u207b\u00b2] + bkg",
+        "Positive q, positive intensity, domain spacing d, correlation length \u03be, scale, background.",
+        "Domain period d, correlation length \u03be, amphiphilicity factor f_a, and Lifshitz regime.",
+        "Assumes a bicontinuous two-phase random field; f_a < 0 indicates periodic correlation waves.",
+        "Empirical two-phase correlation model; good fit does not uniquely prove spinodal morphology.",
+        "model_dependent",
+    ),
     "pr_inversion_interface": ModelCatalogEntry(
         "pr_inversion_interface",
         "P(r) inversion interface",

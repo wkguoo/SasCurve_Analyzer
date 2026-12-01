@@ -89,7 +89,13 @@ class AdvancedTab(QWidget):
         if curve is None:
             self.output.setPlainText("尚未选择曲线。")
             return
-        result = compute_pr(curve, (float(curve.q.min()), float(curve.q.max())), dmax=100.0)
+        from app.core.array_utils import finite_q_bounds
+
+        bounds = finite_q_bounds(curve)
+        if bounds is None:
+            self.output.setPlainText("当前曲线没有可用的有限 q 数据。")
+            return
+        result = compute_pr(curve, bounds, dmax=100.0)
         self.main_window.project.add_analysis_result(result)
         self.output.setPlainText(f"{result.analysis_type}\nwarnings:\n- " + "\n- ".join(result.warnings))
 
@@ -98,7 +104,13 @@ class AdvancedTab(QWidget):
         if curve is None:
             self.output.setPlainText("尚未选择曲线。")
             return
-        result = compute_correlation_function(curve, (float(curve.q.min()), float(curve.q.max())), {})
+        from app.core.array_utils import finite_q_bounds
+
+        bounds = finite_q_bounds(curve)
+        if bounds is None:
+            self.output.setPlainText("当前曲线没有可用的有限 q 数据。")
+            return
+        result = compute_correlation_function(curve, bounds, {})
         self.main_window.project.add_analysis_result(result)
         self.output.setPlainText(f"{result.analysis_type}\nwarnings:\n- " + "\n- ".join(result.warnings))
 

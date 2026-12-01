@@ -4,18 +4,32 @@ from collections import OrderedDict
 from hashlib import sha256
 from io import StringIO
 from pathlib import Path
-from typing import Any, Callable
+import re
+from typing import Any, Callable, Mapping
 
 import numpy as np
 import pandas as pd
 
 from app.core.data_model import CurveData
-from app.core.uncertainty import prepare_input_uncertainty
+from app.core.transforms import normalize_q_unit
+from app.core.uncertainty import SUPPORTED_UNCERTAINTY_KINDS, prepare_input_uncertainty
+from app.core.unit_checks import normalize_intensity_unit
 
 
 COMMENT_PREFIXES = ("#", ";", "//")
 TEXT_ENCODINGS = ("utf-8-sig", "utf-8", "gbk", "utf-16")
 _SOURCE_HASH_ATTR = "_source_sha256"
+_SOURCE_HEADER_METADATA_ATTR = "_source_header_metadata"
+_COMMENT_KV_RE = re.compile(r"^([A-Za-z][A-Za-z0-9_.-]{0,63})\s*[:=]\s*(.+)$")
+_HEADER_PROVENANCE_KEYS = (
+    "intensity_state",
+    "corrections_applied",
+    "do_not_repeat",
+    "uncertainty_model",
+    "uncertainty_type",
+    "k_factor",
+    "thickness_cm",
+)
 
 
 class QImportRangeFilterError(ValueError):
@@ -48,8 +62,66 @@ def _decode_text_with_encoding_fallback(content: bytes, file_path: Path) -> tupl
     raise UnicodeError(f"Could not decode {file_path} with supported encodings: {tried}. Details: {' | '.join(errors)}")
 
 
-def _read_text_without_comments(path: Path) -> tuple[str, str]:
+def parse_comment_metadata(comment_lines: list[str]) -> dict[str, str]:
+    """Extract normalized ``key: value`` / ``key = value`` pairs from comment headers."""
+    parsed: dict[str, str] = {}
+    for line in comment_lines:
+        stripped = line.strip()
+        for prefix in COMMENT_PREFIXES:
+            if stripped.startswith(prefix):
+                stripped = stripped[len(prefix) :].strip()
+                break
+        if not stripped:
+            continue
+        match = _COMMENT_KV_RE.match(stripped)
+        if not match:
+            continue
+        key = match.group(1).strip().lower()
+        value = match.group(2).strip()
+        if key and value:
+            parsed[key] = value
+    return parsed
+
+
+def source_header_metadata_from_table(df: pd.DataFrame) -> dict[str, str]:
+    """Return a shallow copy of comment-header provenance parsed by ``read_table``."""
+    raw = df.attrs.get(_SOURCE_HEADER_METADATA_ATTR)
+    return dict(raw) if isinstance(raw, Mapping) else {}
+
+
+def header_q_unit(header_metadata: Mapping[str, str]) -> str | None:
+    """Return raw q unit declared in comment metadata, or ``None`` if absent."""
+    for key in ("q_unit", "q_units"):
+        value = str(header_metadata.get(key, "")).strip()
+        if value:
+            return value
+    return None
+
+
+def header_intensity_unit(header_metadata: Mapping[str, str]) -> str | None:
+    """Return normalized intensity unit declared in comment metadata, or ``None``."""
+    for key in ("intensity_unit", "i_unit", "intensity_units"):
+        value = str(header_metadata.get(key, "")).strip()
+        if value:
+            return normalize_intensity_unit(value)
+    return None
+
+
+def extract_provenance_from_header_metadata(header_metadata: Mapping[str, str]) -> dict[str, Any]:
+    """Build non-destructive provenance fields from parsed comment headers."""
+    if not header_metadata:
+        return {}
+    provenance: dict[str, Any] = {"source_header_metadata": dict(header_metadata)}
+    for key in _HEADER_PROVENANCE_KEYS:
+        value = str(header_metadata.get(key, "")).strip()
+        if value:
+            provenance[key] = value
+    return provenance
+
+
+def _read_text_and_comments(path: Path) -> tuple[str, str, dict[str, str]]:
     kept_lines: list[str] = []
+    comment_lines: list[str] = []
     content = path.read_bytes()
     text, _encoding = _decode_text_with_encoding_fallback(content, path)
     for line in text.splitlines():
@@ -57,18 +129,44 @@ def _read_text_without_comments(path: Path) -> tuple[str, str]:
         if not stripped:
             continue
         if any(stripped.startswith(prefix) for prefix in COMMENT_PREFIXES):
+            comment_lines.append(stripped)
             continue
         kept_lines.append(line)
-    return "\n".join(kept_lines), sha256(content).hexdigest()
+    return "\n".join(kept_lines), sha256(content).hexdigest(), parse_comment_metadata(comment_lines)
+
+
+def _read_text_without_comments(path: Path) -> tuple[str, str]:
+    text, source_hash, _header_metadata = _read_text_and_comments(path)
+    return text, source_hash
+
+
+def _read_tabular_text(text: str, file_path: Path) -> pd.DataFrame:
+    lines = text.splitlines()
+    first_line = lines[0]
+    sample_data = lines[1:6]
+    suffix = file_path.suffix.lower()
+
+    if suffix == ".tsv" and "\t" in first_line:
+        table = pd.read_csv(StringIO(text), sep="\t")
+    elif "," in first_line and (not sample_data or any("," in row for row in sample_data)):
+        table = pd.read_csv(StringIO(text), sep=",", skipinitialspace=True)
+    elif "\t" in first_line and (not sample_data or all("\t" in row for row in sample_data)):
+        table = pd.read_csv(StringIO(text), sep="\t")
+    else:
+        table = pd.read_csv(StringIO(text), sep=r"\s+", engine="python")
+    table.columns = [str(column).strip() for column in table.columns]
+    return table
 
 
 def read_table(path: str | Path) -> pd.DataFrame:
     file_path = Path(path)
-    text, source_hash = _read_text_without_comments(file_path)
+    text, source_hash, header_metadata = _read_text_and_comments(file_path)
     if not text.strip():
         raise ValueError(f"No tabular data found in {file_path}")
-    table = pd.read_csv(StringIO(text), sep=r"[,\t ]+", engine="python")
+    table = _read_tabular_text(text, file_path)
     table.attrs[_SOURCE_HASH_ATTR] = source_hash
+    if header_metadata:
+        table.attrs[_SOURCE_HEADER_METADATA_ATTR] = header_metadata
     return table
 
 
@@ -242,8 +340,8 @@ def load_curve(
     intensity_column: str | int = "I",
     error_column: str | int | None = None,
     name: str | None = None,
-    q_unit: str = "A^-1",
-    intensity_unit: str = "a.u.",
+    q_unit: str | None = None,
+    intensity_unit: str | None = None,
     metadata: dict[str, Any] | None = None,
     limit_q_range: bool = False,
     q_min: float | None = None,
@@ -252,6 +350,7 @@ def load_curve(
 ) -> CurveData:
     file_path = Path(path)
     df = read_table(file_path) if table_cache is None else table_cache.read(file_path, read_table)
+    header_metadata = source_header_metadata_from_table(df)
     if isinstance(error_column, str) and not error_column.strip():
         error_column = None
     q = pd.to_numeric(_column_to_series(df, q_column), errors="coerce").to_numpy()
@@ -276,10 +375,36 @@ def load_curve(
     )
 
     curve_metadata = dict(metadata or {})
+    for key, value in extract_provenance_from_header_metadata(header_metadata).items():
+        curve_metadata.setdefault(key, value)
     actual_error_column = (
         df.columns[error_column] if isinstance(error_column, int) else error_column
     )
+    if (
+        error is not None
+        and "uncertainty_kind" not in curve_metadata
+        and str(actual_error_column or "").strip().lower() == "error"
+    ):
+        header_kind = str(header_metadata.get("uncertainty_kind", "")).strip()
+        if header_kind in SUPPORTED_UNCERTAINTY_KINDS and header_kind != "missing":
+            curve_metadata["uncertainty_kind"] = header_kind
     error = prepare_input_uncertainty(error, actual_error_column, df.columns, curve_metadata)
+
+    resolved_q_unit = (q_unit.strip() if isinstance(q_unit, str) else q_unit) or None
+    if resolved_q_unit is None:
+        raw_header_q_unit = header_q_unit(header_metadata)
+        if raw_header_q_unit is not None:
+            try:
+                resolved_q_unit = normalize_q_unit(raw_header_q_unit)
+            except ValueError:
+                resolved_q_unit = raw_header_q_unit
+        else:
+            resolved_q_unit = "A^-1"
+
+    resolved_intensity_unit = (intensity_unit.strip() if isinstance(intensity_unit, str) else intensity_unit) or None
+    if resolved_intensity_unit is None:
+        resolved_intensity_unit = header_intensity_unit(header_metadata) or "a.u."
+
     if limit_q_range:
         curve_metadata["import_q_range_filter"] = {
             "enabled": True,
@@ -319,8 +444,8 @@ def load_curve(
         q=q,
         intensity=intensity,
         error=error,
-        q_unit=q_unit,
-        intensity_unit=intensity_unit,
+        q_unit=resolved_q_unit,
+        intensity_unit=resolved_intensity_unit,
         source_file=file_path,
         metadata=curve_metadata,
         processing_history=history,

@@ -3,6 +3,7 @@ from __future__ import annotations
 from pathlib import Path
 
 from app.core.analysis_schema import scalar_result_items
+from app.core.array_utils import finite_q_bounds
 from app.core.data_model import AnalysisResult, CurveData, FormalRecord, HistoryRecord, utc_now_iso
 
 
@@ -28,12 +29,14 @@ def generate_markdown_report(
     ]
     curves_by_id = {curve.curve_id: curve for curve in curves}
     for curve in curves:
+        bounds = finite_q_bounds(curve)
+        q_range_text = "N/A" if bounds is None else f"{bounds[0]} to {bounds[1]} {curve.q_unit}"
         lines.extend(
             [
                 f"### {curve.name}",
                 f"- curve_id: `{curve.curve_id}`",
                 f"- source_file: `{curve.source_file}`",
-                f"- q range: {float(curve.q.min())} to {float(curve.q.max())} {curve.q_unit}",
+                f"- q range: {q_range_text}",
                 f"- points: {curve.q.size}",
                 "",
             ]

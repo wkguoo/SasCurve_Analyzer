@@ -187,7 +187,7 @@ def discover_study(input_dir: str | Path, config: dict[str, Any] | None = None) 
     sidecars = {Path(values["metadata_path"]).resolve() for values in [config.get("analysis", {}), *config.get("samples", {}).values()] if values.get("metadata_path")}
     files = [p.resolve() for p in root.rglob("*") if p.is_file() and p.suffix.lower() in SUPPORTED_CURVE_EXTENSIONS and p.resolve() not in sidecars]
     if not files:
-        raise ValueError("No calibrated .csv/.txt/.dat curve files found")
+        raise ValueError("No calibrated .csv/.tsv/.txt/.dat curve files found")
     if any(not path.is_relative_to(root) for path in files) or len(set(files)) != len(files):
         raise ValueError("Curve links must stay within input root and must not duplicate a source")
     files.sort(key=lambda path: natural_sort_key(path.relative_to(root).as_posix()))

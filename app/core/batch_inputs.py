@@ -14,7 +14,7 @@ from app.core.data_model import CurveData
 from app.core.io import TableReadCache
 
 
-SUPPORTED_CURVE_EXTENSIONS = {".csv", ".txt", ".dat"}
+SUPPORTED_CURVE_EXTENSIONS = {".csv", ".tsv", ".txt", ".dat"}
 
 
 @dataclass

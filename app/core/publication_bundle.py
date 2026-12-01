@@ -207,7 +207,6 @@ def _length_units_match(q_unit: str, rg_unit: str) -> bool:
 
 def _dimensionless_parameters(run: AutoBatchRun, ordered: list[tuple[CurveData, dict[str, Any], float, str]]) -> tuple[dict[str, dict[str, Any]], list[dict[str, Any]]]:
     by_curve: dict[str, list[Any]] = {}
-    curve_by_id = {str(curve.curve_id): curve for curve, _, _, _ in ordered}
     for envelope in run.analyses:
         if str(getattr(envelope, "analysis_type", "")) == "guinier":
             by_curve.setdefault(str(getattr(envelope, "curve_id", "")), []).append(envelope)
@@ -378,7 +377,6 @@ def _frame_envelope_rows(
     ordered: list[tuple[CurveData, dict[str, Any], float | None, str]],
     failed_frames: list[dict[str, Any]] | None = None,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
-    curve_meta = {str(curve.curve_id): (curve, meta, x, x_source) for curve, meta, x, x_source in ordered}
     envelopes_by_key: dict[tuple[str, str, str], list[Any]] = {}
     tracks: dict[tuple[str, str, str, str], dict[str, Any]] = {}
     shape_rows: list[dict[str, Any]] = []

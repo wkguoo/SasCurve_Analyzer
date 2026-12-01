@@ -9,6 +9,7 @@ from app.ui.main_window import MainWindow
 
 def test_main_window_exposes_auto_batch_tab(tmp_path) -> None:
     app = QApplication.instance() or QApplication([])
+    assert app is not None
     window = MainWindow()
     try:
         tab = window.auto_batch_tab
@@ -33,6 +34,7 @@ def test_main_window_exposes_auto_batch_tab(tmp_path) -> None:
 
 def test_effective_q_range_is_validated_before_worker_start(tmp_path) -> None:
     app = QApplication.instance() or QApplication([])
+    assert app is not None
     window = MainWindow()
     try:
         tab = window.auto_batch_tab
@@ -49,6 +51,7 @@ def test_effective_q_range_is_validated_before_worker_start(tmp_path) -> None:
 
 def test_cancel_control_sets_worker_cancellation_request(tmp_path) -> None:
     app = QApplication.instance() or QApplication([])
+    assert app is not None
     window = MainWindow()
     try:
         tab = window.auto_batch_tab

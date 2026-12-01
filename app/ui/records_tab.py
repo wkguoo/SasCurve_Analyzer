@@ -147,7 +147,11 @@ class RecordsTab(QWidget):
         if source_type == "curve":
             curve = self.main_window.project.get_curve(source_id)
             if curve is not None:
-                kwargs["q_range"] = (float(curve.q.min()), float(curve.q.max()))
+                from app.core.array_utils import finite_q_bounds
+
+                bounds = finite_q_bounds(curve)
+                if bounds is not None:
+                    kwargs["q_range"] = bounds
         record = create_formal_record(source_type, source_id, title, **kwargs)
         self.main_window.project.add_formal_record(record)
         self.main_window.project.add_history_record(

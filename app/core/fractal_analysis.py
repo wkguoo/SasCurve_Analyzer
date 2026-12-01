@@ -1,7 +1,5 @@
 from __future__ import annotations
 
-import numpy as np
-
 from app.core.analysis_schema import RESULT_GROUP_FRACTAL, merge_standard_metadata
 from app.core.data_model import AnalysisResult, CurveData
 from app.core.model_free import local_slope, power_law_analysis

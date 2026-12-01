@@ -8,8 +8,16 @@ import numpy as np
 import pandas as pd
 
 from app.core.batch_import import infer_curve_columns
-from app.core.io import TableReadCache, apply_q_import_range_filter, read_table
-from app.core.uncertainty import input_uncertainty_kind
+from app.core.io import (
+    TableReadCache,
+    apply_q_import_range_filter,
+    header_intensity_unit,
+    header_q_unit,
+    read_table,
+    source_header_metadata_from_table,
+)
+from app.core.transforms import normalize_q_unit
+from app.core.uncertainty import SUPPORTED_UNCERTAINTY_KINDS, input_uncertainty_kind
 
 
 @dataclass(frozen=True)
@@ -72,12 +80,17 @@ def preview_curve_file(
     try:
         df = read_table(file_path) if table_cache is None else table_cache.read(file_path, read_table)
     except Exception as exc:
-        return ImportPreview(path=str(file_path), status="error", messages=[f"发生了什么：无法读取表格数据。", f"技术细节：{exc}"])
+        return ImportPreview(path=str(file_path), status="error", messages=["发生了什么：无法读取表格数据。", f"技术细节：{exc}"])
 
+    header_metadata = source_header_metadata_from_table(df)
     columns = [str(column) for column in df.columns]
     preview_rows = df.head(max_rows).replace({np.nan: None}).to_dict(orient="records")
     messages: list[str] = []
     diagnostics: dict[str, Any] = {"row_count": int(len(df)), "column_count": int(len(columns))}
+    if header_metadata:
+        diagnostics["source_header_metadata"] = header_metadata
+        if "intensity_state" in header_metadata:
+            diagnostics["intensity_state"] = header_metadata["intensity_state"]
 
     if df.empty:
         return ImportPreview(
@@ -93,7 +106,7 @@ def preview_curve_file(
     try:
         inferred = None
         if q_column is None or intensity_column is None:
-            inferred = infer_curve_columns(columns)
+            inferred = infer_curve_columns(columns, df=df, header_metadata=header_metadata)
             q_column = inferred.q_column
             intensity_column = inferred.intensity_column
             if error_column is None:
@@ -101,20 +114,35 @@ def preview_curve_file(
             messages.extend(inferred.warnings)
         else:
             try:
-                inferred = infer_curve_columns(columns)
+                inferred = infer_curve_columns(columns, df=df, header_metadata=header_metadata)
             except (ValueError, TypeError, KeyError):
                 inferred = None
 
         q_unit = (q_unit.strip() if isinstance(q_unit, str) else q_unit) or None
         intensity_unit = (intensity_unit.strip() if isinstance(intensity_unit, str) else intensity_unit) or None
         if q_unit is None:
-            q_unit = inferred.q_unit if inferred is not None else "A^-1"
-            if inferred is None:
-                messages.append("Warning：q unit 未显式传入且无法从列名推断，预览使用默认值 A^-1。")
+            if inferred is not None:
+                q_unit = inferred.q_unit
+            else:
+                raw_header_q = header_q_unit(header_metadata)
+                if raw_header_q is not None:
+                    try:
+                        q_unit = normalize_q_unit(raw_header_q)
+                    except ValueError:
+                        q_unit = raw_header_q
+                else:
+                    q_unit = "A^-1"
+                    messages.append("Warning：q unit 未显式传入且无法从列名推断，预览使用默认值 A^-1。")
         if intensity_unit is None:
-            intensity_unit = inferred.intensity_unit if inferred is not None else "a.u."
-            if inferred is None:
-                messages.append("Warning：intensity unit 未显式传入且无法从列名推断，预览使用默认值 a.u.。")
+            if inferred is not None:
+                intensity_unit = inferred.intensity_unit
+            else:
+                raw_header_i = header_intensity_unit(header_metadata)
+                if raw_header_i is not None:
+                    intensity_unit = raw_header_i
+                else:
+                    intensity_unit = "a.u."
+                    messages.append("Warning：intensity unit 未显式传入且无法从列名推断，预览使用默认值 a.u.。")
 
         if error_column is not None and not str(error_column).strip():
             error_column = None
@@ -138,12 +166,25 @@ def preview_curve_file(
 
     q_data_min, q_data_max = _finite_min_max(q)
     i_min, i_max = _finite_min_max(intensity)
+    uncertainty_all_nan = bool(inferred.uncertainty_all_nan) if inferred is not None and error is None else False
+    if error is None:
+        uncertainty_kind = "missing"
+    elif not np.any(np.isfinite(error)):
+        uncertainty_kind = "missing"
+        uncertainty_all_nan = True
+    else:
+        uncertainty_kind = input_uncertainty_kind(error_column, columns)
+        if str(error_column or "").strip().lower() == "error":
+            header_kind = str(header_metadata.get("uncertainty_kind", "")).strip()
+            if header_kind in SUPPORTED_UNCERTAINTY_KINDS and header_kind != "missing":
+                uncertainty_kind = header_kind
     diagnostics.update(
         {
             "q_column": q_column,
             "intensity_column": intensity_column,
             "error_column": error_column,
-            "uncertainty_kind": input_uncertainty_kind(error_column, columns),
+            "uncertainty_kind": uncertainty_kind,
+            "uncertainty_all_nan": uncertainty_all_nan,
             "q_unit": q_unit,
             "intensity_unit": intensity_unit,
             "q_min": q_data_min,
@@ -157,7 +198,13 @@ def preview_curve_file(
             "intensity_negative_count": int(np.sum(np.isfinite(intensity) & (intensity < 0))),
         }
     )
-    if diagnostics["uncertainty_kind"] in {"series_std", "unknown"}:
+    if uncertainty_all_nan:
+        messages.append("Warning：error/sigma 列全部为 NaN，导入时将按缺失误差处理，不会伪造不确定度。")
+    elif diagnostics["uncertainty_kind"] == "partial_known_component":
+        messages.append(
+            f"Warning：{error_column} 仅代表部分统计不确定度 (partial_known_component)，不包含全部系统误差分量。"
+        )
+    elif diagnostics["uncertainty_kind"] in {"series_std", "unknown"}:
         messages.append(
             f"Warning：{error_column} 的含义为 {diagnostics['uncertainty_kind']}，"
             "保留为源数据，不作为实测误差参与加权拟合。"

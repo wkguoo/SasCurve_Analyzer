@@ -53,8 +53,12 @@ def _json_default(value: Any) -> Any:
 def _write_json_atomic(path: Path, payload: Any) -> None:
     """Leave the last complete cache record intact if writing is interrupted."""
     temporary = path.with_name(f".{path.name}.{uuid4().hex[:8]}.tmp")
-    temporary.write_text(json.dumps(payload, ensure_ascii=False, indent=2, default=_json_default), encoding="utf-8")
-    temporary.replace(path)
+    try:
+        temporary.write_text(json.dumps(payload, ensure_ascii=False, indent=2, default=_json_default), encoding="utf-8")
+        temporary.replace(path)
+    except BaseException:
+        temporary.unlink(missing_ok=True)
+        raise
 
 
 def _safe_token(value: object) -> str:

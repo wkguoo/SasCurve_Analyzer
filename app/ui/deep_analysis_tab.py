@@ -1,6 +1,8 @@
 from __future__ import annotations
 
-from PySide6.QtWidgets import QCheckBox, QComboBox, QDoubleSpinBox, QFormLayout, QHBoxLayout, QTextEdit, QVBoxLayout, QWidget
+from PySide6.QtWidgets import QCheckBox, QComboBox, QDoubleSpinBox, QFormLayout, QTextEdit, QVBoxLayout, QWidget
+
+from app.core.array_utils import finite_q_bounds
 
 from app.core.auto_batch_schema import DEFAULT_EFFECTIVE_Q_RANGE
 from app.core.deep_analysis import DeepAnalysisOptions, SAMPLE_TYPES, SHAPE_MODELS, run_deep_analysis
@@ -110,8 +112,12 @@ class DeepAnalysisTab(QWidget):
         if curve is None:
             self.output.setPlainText("尚未选择曲线。")
             return
-        self.q_min.setValue(float(curve.q.min()))
-        self.q_max.setValue(float(curve.q.max()))
+        bounds = finite_q_bounds(curve)
+        if bounds is None:
+            self.output.setPlainText("当前曲线没有可用的有限 q 数据。")
+            return
+        self.q_min.setValue(bounds[0])
+        self.q_max.setValue(bounds[1])
 
     def run_deep_analysis(self) -> None:
         curve = self.main_window.current_curve()

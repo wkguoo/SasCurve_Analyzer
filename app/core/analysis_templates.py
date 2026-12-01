@@ -43,9 +43,15 @@ def load_template(path: str | Path) -> AnalysisTemplate:
 
 
 def apply_template(template: AnalysisTemplate, curves: list[CurveData]):
+    from app.core.array_utils import finite_q_bounds
+
     steps: list[PipelineStep] = []
     for curve in curves:
-        q_range = template.q_range or (float(curve.q.min()), float(curve.q.max()))
+        q_range = template.q_range
+        if q_range is None:
+            q_range = finite_q_bounds(curve)
+            if q_range is None:
+                raise ValueError(f"Curve '{curve.name}' contains no finite q values.")
         steps.append(PipelineStep.create("validate", [curve.curve_id], {"q_range": q_range}))
         if template.guinier_settings.get("enabled", True):
             steps.append(PipelineStep.create("guinier", [curve.curve_id], {"q_range": q_range, **template.guinier_settings}))
