@@ -9,10 +9,17 @@ Design guarantees:
 - Discrete NVIDIA GPUs (GTX/RTX/Quadro/Tesla/Blackwell) strictly outrank integrated
   GPUs (e.g., AMD ``gfx1036`` 1-CU iGPU, Intel UHD/Iris), even when an iGPU reports
   large shared host memory.
-- Forward-compatible with NVIDIA RTX 5060 Ti (Blackwell ``sm_120``): probes
-  ``cupy`` -> ``torch.cuda`` (with a live FP64 kernel smoke test catching arch
-  mismatches cleanly) -> ``pyopencl`` (driver JIT works on GTX 1070 today and
-  RTX 5060 Ti day-1) -> ``numpy`` CPU fallback.
+- Forward-compatible with newer NVIDIA architectures (including Blackwell ``sm_120``
+  targets): probes ``cupy`` -> ``torch.cuda`` (skipping CPU-only PyTorch wheels
+  without paying multi-second import overhead, and running a live FP64 kernel smoke
+  test on CUDA builds to catch arch mismatches cleanly) -> ``pyopencl`` (driver JIT)
+  -> ``numpy`` CPU fallback.
+- All worker limits and GPU allocation/chunking budgets derive dynamically from
+  queried physical CPU cores, host RAM, device VRAM, and compute units — never
+  hardcoded to a single GPU or CPU model.
+- Honest runtime execution tracking (``ComputeExecutionStats`` /
+  ``track_compute_execution``): reports GPU execution ONLY when GPU kernels actually
+  execute, and records explicit fallback reasons otherwise.
 - Never crashes when a GPU or optional library is absent, busy, or incompatible;
   falls back gracefully to deterministic NumPy CPU execution.
 - Zero Qt imports and lazy optional GPU library imports so headless CLI startup
@@ -21,15 +28,19 @@ Design guarantees:
 
 from __future__ import annotations
 
+from contextlib import contextmanager
 from dataclasses import asdict, dataclass, field
+import importlib.util
 import math
 import os
+from pathlib import Path
 import platform
 import re
+import sys
 import threading
 import time
 import warnings as _warnings
-from typing import Any, Mapping
+from typing import Any, Iterator, Mapping
 
 import numpy as np
 
@@ -49,14 +60,17 @@ _BLAS_THREAD_ENV_VARS = (
     "BLIS_NUM_THREADS",
 )
 
-# Smart size thresholds: small unit-test arrays remain zero-overhead on CPU
-# unless explicitly forced via ``force_gpu=True``.
-GPU_SINC_MIN_ELEMENTS = 32_768
-GPU_COSINE_MIN_ELEMENTS = 32_768
-GPU_BOOTSTRAP_MIN_ELEMENTS = 16_384
-GPU_PAIRWISE_MIN_OPS = 32_768
-GPU_SVD_MIN_ELEMENTS = 32_768
-GPU_GRID_MIN_ELEMENTS = 16_384
+# Calibrated per-operation GPU offload thresholds (derived from real-curve FP64
+# crossover measurements; small arrays remain zero-overhead on CPU unless
+# explicitly forced via ``force_gpu=True``).
+GPU_SINC_MIN_ELEMENTS = 131_072
+GPU_MATVEC_MIN_ELEMENTS = 16_777_216
+GPU_NORMAL_EQ_MIN_OPS = 64_000_000
+GPU_COSINE_MIN_ELEMENTS = 320_000
+GPU_BOOTSTRAP_MIN_ELEMENTS = 100_000
+GPU_PAIRWISE_MIN_OPS = 262_144
+GPU_SVD_MIN_ELEMENTS = 16_384
+GPU_GRID_MIN_ELEMENTS = 262_144
 
 _INTEGRATED_GPU_MARKERS = (
     "gfx1036",
@@ -226,6 +240,38 @@ __kernel void cosine_transform_fp64(
         acc += weighted_trap[i] * cos(q[i] * rv);
     }
     gamma[j] = acc * inv_denom;
+}
+
+__kernel void cosine_transform_reduce_fp64(
+    __global const double *q,
+    __global const double *weighted_trap,
+    __global const double *r,
+    __global double *gamma,
+    const int n_q,
+    const int n_r,
+    const double inv_denom,
+    __local double *scratch
+) {
+    const int j = get_group_id(0);
+    const int lid = get_local_id(0);
+    const int lsize = get_local_size(0);
+    if (j >= n_r) return;
+    const double rv = r[j];
+    double acc = 0.0;
+    for (int i = lid; i < n_q; i += lsize) {
+        acc += weighted_trap[i] * cos(q[i] * rv);
+    }
+    scratch[lid] = acc;
+    barrier(CLK_LOCAL_MEM_FENCE);
+    for (int offset = lsize >> 1; offset > 0; offset >>= 1) {
+        if (lid < offset) {
+            scratch[lid] += scratch[lid + offset];
+        }
+        barrier(CLK_LOCAL_MEM_FENCE);
+    }
+    if (lid == 0) {
+        gamma[j] = scratch[0] * inv_denom;
+    }
 }
 
 __kernel void bootstrap_linear_batch_fp64(
@@ -466,6 +512,156 @@ __kernel void screen_model_grid_fp64(
     }
     costs[c] = sse;
 }
+
+__kernel void screen_model_grid_reduce_fp64(
+    __global const double *q,
+    __global const double *target,
+    __global const double *inv_sigma,
+    __global const double *params,
+    __global double *costs,
+    const int n_cand,
+    const int n_q,
+    const int n_params,
+    const int model_code,
+    const int log_residual,
+    __local double *scratch
+) {
+    const int c = get_group_id(0);
+    const int lid = get_local_id(0);
+    const int lsize = get_local_size(0);
+    if (c >= n_cand) return;
+    const int base = c * n_params;
+    double sse = 0.0;
+    int valid_code = 1;
+    const double TWO_PI = 6.28318530717958647692;
+
+    if (model_code == 0 || model_code == 1) {
+        double sc = 0.0;
+        double d_val = 1.0;
+        double xi_val = 1.0;
+        double bkg = 0.0;
+        if (model_code == 0) {
+            d_val = fmax(params[base + 0], 1.0e-12);
+            xi_val = fmax(params[base + 1], 1.0e-12);
+            sc = params[base + 2];
+            bkg = (n_params > 3) ? params[base + 3] : 0.0;
+        } else {
+            double log_sc = fmin(fmax(params[base + 0], -700.0), 700.0);
+            sc = exp(log_sc);
+            d_val = fmax(params[base + 1], 1.0e-12);
+            xi_val = fmax(params[base + 2], 1.0e-12);
+            bkg = (n_params > 3) ? params[base + 3] : 0.0;
+        }
+        const double k = TWO_PI / d_val;
+        const double k2 = k * k;
+        const double inv_xi2 = 1.0 / (xi_val * xi_val);
+        const double a2 = (k2 + inv_xi2) * (k2 + inv_xi2);
+        const double c_term = 4.0 * k2 * inv_xi2;
+        for (int i = lid; i < n_q; i += lsize) {
+            const double q2 = q[i] * q[i];
+            const double diff_term = q2 - k2 + inv_xi2;
+            const double denom = fmax(diff_term * diff_term + c_term, 1.0e-30);
+            const double pred = sc * (a2 / denom) + bkg;
+            const double val = log_residual ? log(fmax(pred, 1.0e-30)) : pred;
+            const double r = (val - target[i]) * inv_sigma[i];
+            sse += r * r;
+        }
+    } else if (model_code == 2) {
+        const double radius = fmax(params[base + 0], 1.0e-12);
+        const double sc = params[base + 1];
+        const double bkg = params[base + 2];
+        for (int i = lid; i < n_q; i += lsize) {
+            const double amp = _sphere_amp_fp64(q[i] * radius);
+            const double pred = sc * amp * amp + bkg;
+            const double val = log_residual ? log(fmax(pred, 1.0e-30)) : pred;
+            const double r = (val - target[i]) * inv_sigma[i];
+            sse += r * r;
+        }
+    } else if (model_code == 3) {
+        const double rg = fmax(params[base + 0], 1.0e-12);
+        const double sc = params[base + 1];
+        const double bkg = params[base + 2];
+        for (int i = lid; i < n_q; i += lsize) {
+            const double x = (q[i] * rg) * (q[i] * rg);
+            const double form = (x > 1.0e-8) ? (2.0 * (exp(-x) + x - 1.0) / (x * x)) : 1.0;
+            const double pred = sc * form + bkg;
+            const double val = log_residual ? log(fmax(pred, 1.0e-30)) : pred;
+            const double r = (val - target[i]) * inv_sigma[i];
+            sse += r * r;
+        }
+    } else if (model_code == 4) {
+        const double xi = fmax(params[base + 0], 1.0e-12);
+        const double sc = params[base + 1];
+        const double bkg = params[base + 2];
+        for (int i = lid; i < n_q; i += lsize) {
+            const double x = q[i] * xi;
+            const double denom = 1.0 + x * x;
+            const double pred = sc / (denom * denom) + bkg;
+            const double val = log_residual ? log(fmax(pred, 1.0e-30)) : pred;
+            const double r = (val - target[i]) * inv_sigma[i];
+            sse += r * r;
+        }
+    } else if (model_code == 5) {
+        const double dim = fmin(fmax(params[base + 0], 1.0), 3.0);
+        const double cutoff = fmax(params[base + 1], 1.0e-12);
+        const double sc = params[base + 2];
+        const double bkg = params[base + 3];
+        const double inv_cut2 = 1.0 / (cutoff * cutoff);
+        const double expo = -0.5 * dim;
+        for (int i = lid; i < n_q; i += lsize) {
+            const double qv = fmax(q[i], 1.0e-12);
+            const double pred = sc * pow(qv * qv + inv_cut2, expo) + bkg;
+            const double val = log_residual ? log(fmax(pred, 1.0e-30)) : pred;
+            const double r = (val - target[i]) * inv_sigma[i];
+            sse += r * r;
+        }
+    } else if (model_code == 6) {
+        const double sdim = fmin(fmax(params[base + 0], 2.0), 3.0);
+        const double sc = params[base + 1];
+        const double bkg = params[base + 2];
+        const double expo = -(6.0 - sdim);
+        for (int i = lid; i < n_q; i += lsize) {
+            const double qv = fmax(q[i], 1.0e-12);
+            const double pred = sc * pow(qv, expo) + bkg;
+            const double val = log_residual ? log(fmax(pred, 1.0e-30)) : pred;
+            const double r = (val - target[i]) * inv_sigma[i];
+            sse += r * r;
+        }
+    } else if (model_code == 7) {
+        const double r_core = fmax(params[base + 0], 1.0e-12);
+        const double r_tot = r_core + fmax(params[base + 1], 1.0e-12);
+        const double c_core = params[base + 2];
+        const double c_shell = params[base + 3];
+        const double sc = params[base + 4];
+        const double bkg = params[base + 5];
+        const double v_core = r_core * r_core * r_core;
+        const double v_tot = r_tot * r_tot * r_tot;
+        const double norm = fmax(v_tot * v_tot, 1.0e-24);
+        for (int i = lid; i < n_q; i += lsize) {
+            const double a_core = _sphere_amp_fp64(q[i] * r_core);
+            const double a_tot = _sphere_amp_fp64(q[i] * r_tot);
+            const double amp = c_core * v_core * a_core + c_shell * (v_tot * a_tot - v_core * a_core);
+            const double pred = sc * ((amp * amp) / norm) + bkg;
+            const double val = log_residual ? log(fmax(pred, 1.0e-30)) : pred;
+            const double r = (val - target[i]) * inv_sigma[i];
+            sse += r * r;
+        }
+    } else {
+        valid_code = 0;
+    }
+
+    scratch[lid] = valid_code ? sse : NAN;
+    barrier(CLK_LOCAL_MEM_FENCE);
+    for (int offset = lsize >> 1; offset > 0; offset >>= 1) {
+        if (lid < offset) {
+            scratch[lid] += scratch[lid + offset];
+        }
+        barrier(CLK_LOCAL_MEM_FENCE);
+    }
+    if (lid == 0) {
+        costs[c] = valid_code ? scratch[0] : NAN;
+    }
+}
 """
 
 
@@ -560,6 +756,273 @@ class ComputePolicy:
         }
 
 
+@dataclass
+class ComputeExecutionStats:
+    """Honest runtime counter of actual GPU vs CPU kernel executions.
+
+    Tracks what *actually* ran on GPU versus CPU during a batch, deep analysis,
+    or worker invocation, so callers never falsely report GPU usage when 0 GPU
+    kernels executed.
+    """
+
+    gpu_ops_executed: int = 0
+    cpu_ops_executed: int = 0
+    actual_gpu_backend: str | None = None
+    actual_gpu_device: str | None = None
+    gpu_ops_by_kernel: dict[str, int] = field(default_factory=dict)
+    cpu_ops_by_kernel: dict[str, int] = field(default_factory=dict)
+    fallback_reasons: list[str] = field(default_factory=list)
+    runtime_errors: list[str] = field(default_factory=list)
+    below_threshold_ops: int = 0
+    runtime_fallback_ops: int = 0
+
+    def _add_unique(self, target: list[str], reason: str | None) -> None:
+        if not reason:
+            return
+        text = str(reason).strip()
+        if text and text not in target:
+            target.append(text)
+
+    def record_gpu_op(self, kernel_name: str, backend: str, device_label: str | None = None) -> None:
+        self.gpu_ops_executed += 1
+        self.gpu_ops_by_kernel[kernel_name] = int(self.gpu_ops_by_kernel.get(kernel_name, 0)) + 1
+        if not self.actual_gpu_backend:
+            self.actual_gpu_backend = str(backend)
+        if device_label and not self.actual_gpu_device:
+            self.actual_gpu_device = str(device_label)
+
+    def record_cpu_op(
+        self,
+        kernel_name: str,
+        *,
+        reason: str | None = None,
+        below_threshold: bool = False,
+        runtime_error: str | None = None,
+    ) -> None:
+        self.cpu_ops_executed += 1
+        self.cpu_ops_by_kernel[kernel_name] = int(self.cpu_ops_by_kernel.get(kernel_name, 0)) + 1
+        if below_threshold:
+            self.below_threshold_ops += 1
+            self._add_unique(self.fallback_reasons, "below_gpu_threshold")
+        if runtime_error:
+            self.runtime_fallback_ops += 1
+            self._add_unique(self.runtime_errors, runtime_error)
+            self._add_unique(self.fallback_reasons, runtime_error)
+        elif reason and reason != "cpu_requested":
+            self._add_unique(self.fallback_reasons, reason)
+
+    def merge(self, other: ComputeExecutionStats | Mapping[str, Any] | None) -> None:
+        if other is None:
+            return
+        src = other if isinstance(other, ComputeExecutionStats) else ComputeExecutionStats.from_dict(other)
+        self.gpu_ops_executed += int(src.gpu_ops_executed)
+        self.cpu_ops_executed += int(src.cpu_ops_executed)
+        self.below_threshold_ops += int(src.below_threshold_ops)
+        self.runtime_fallback_ops += int(src.runtime_fallback_ops)
+        if not self.actual_gpu_backend and src.actual_gpu_backend:
+            self.actual_gpu_backend = src.actual_gpu_backend
+        if not self.actual_gpu_device and src.actual_gpu_device:
+            self.actual_gpu_device = src.actual_gpu_device
+        for k, v in src.gpu_ops_by_kernel.items():
+            self.gpu_ops_by_kernel[str(k)] = int(self.gpu_ops_by_kernel.get(str(k), 0)) + int(v)
+        for k, v in src.cpu_ops_by_kernel.items():
+            self.cpu_ops_by_kernel[str(k)] = int(self.cpu_ops_by_kernel.get(str(k), 0)) + int(v)
+        for reason in src.fallback_reasons:
+            self._add_unique(self.fallback_reasons, reason)
+        for err in src.runtime_errors:
+            self._add_unique(self.runtime_errors, err)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "gpu_ops_executed": int(self.gpu_ops_executed),
+            "cpu_ops_executed": int(self.cpu_ops_executed),
+            "actual_gpu_backend": self.actual_gpu_backend,
+            "actual_gpu_device": self.actual_gpu_device,
+            "gpu_ops_by_kernel": {str(k): int(v) for k, v in self.gpu_ops_by_kernel.items()},
+            "cpu_ops_by_kernel": {str(k): int(v) for k, v in self.cpu_ops_by_kernel.items()},
+            "fallback_reasons": list(self.fallback_reasons),
+            "runtime_errors": list(self.runtime_errors),
+            "below_threshold_ops": int(self.below_threshold_ops),
+            "runtime_fallback_ops": int(self.runtime_fallback_ops),
+        }
+
+    @classmethod
+    def from_dict(cls, payload: Mapping[str, Any]) -> ComputeExecutionStats:
+        return cls(
+            gpu_ops_executed=int(payload.get("gpu_ops_executed", 0) or 0),
+            cpu_ops_executed=int(payload.get("cpu_ops_executed", 0) or 0),
+            actual_gpu_backend=payload.get("actual_gpu_backend"),
+            actual_gpu_device=payload.get("actual_gpu_device"),
+            gpu_ops_by_kernel={str(k): int(v) for k, v in (payload.get("gpu_ops_by_kernel") or {}).items()},
+            cpu_ops_by_kernel={str(k): int(v) for k, v in (payload.get("cpu_ops_by_kernel") or {}).items()},
+            fallback_reasons=[str(x) for x in (payload.get("fallback_reasons") or []) if x],
+            runtime_errors=[str(x) for x in (payload.get("runtime_errors") or []) if x],
+            below_threshold_ops=int(payload.get("below_threshold_ops", 0) or 0),
+            runtime_fallback_ops=int(payload.get("runtime_fallback_ops", 0) or 0),
+        )
+
+    def resolve_runtime_summary(
+        self,
+        policy: ComputePolicy,
+        *,
+        execution_mode: str = "sequential",
+        workers_used: int = 1,
+        all_from_cache: bool = False,
+        extra: Mapping[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """Build the honest runtime report dict from actual executed ops."""
+        if self.gpu_ops_executed > 0:
+            actual_backend = self.actual_gpu_backend or policy.resolved_backend
+            actual_device = self.actual_gpu_device or policy.gpu_device_label
+            fallback_reason = "; ".join(self.runtime_errors) if self.runtime_errors else None
+        else:
+            actual_backend = "cpu"
+            actual_device = None
+            if policy.requested_backend == "cpu":
+                fallback_reason = None
+            elif self.runtime_errors:
+                fallback_reason = "; ".join(self.runtime_errors)
+            elif policy.fallback_reason:
+                fallback_reason = policy.fallback_reason
+            elif self.below_threshold_ops > 0 or "below_gpu_threshold" in self.fallback_reasons:
+                fallback_reason = "; ".join(self.fallback_reasons) if self.fallback_reasons else "below_gpu_threshold"
+            elif self.fallback_reasons:
+                fallback_reason = "; ".join(self.fallback_reasons)
+            elif all_from_cache and self.cpu_ops_executed == 0:
+                fallback_reason = "all_jobs_from_cache"
+            else:
+                fallback_reason = "cpu_only_workload"
+
+        reasons = list(self.fallback_reasons)
+        if fallback_reason and fallback_reason not in reasons:
+            reasons.append(fallback_reason)
+
+        summary: dict[str, Any] = {
+            "requested_backend": policy.requested_backend,
+            "policy_backend": policy.resolved_backend,
+            "resolved_backend": actual_backend,
+            "actual_backend": actual_backend,
+            "gpu_device": actual_device,
+            "policy_gpu_device": policy.gpu_device_label,
+            "actual_gpu_device": actual_device,
+            "workers_requested": policy.workers_requested,
+            "workers_used": int(max(1, workers_used)),
+            "execution_mode": str(execution_mode),
+            "gpu_ops_executed": int(self.gpu_ops_executed),
+            "cpu_ops_executed": int(self.cpu_ops_executed),
+            "gpu_ops_by_kernel": {str(k): int(v) for k, v in self.gpu_ops_by_kernel.items()},
+            "cpu_ops_by_kernel": {str(k): int(v) for k, v in self.cpu_ops_by_kernel.items()},
+            "below_threshold_ops": int(self.below_threshold_ops),
+            "runtime_fallback_ops": int(self.runtime_fallback_ops),
+            "fallback_reason": fallback_reason,
+            "fallback_reasons": reasons,
+            "runtime_errors": list(self.runtime_errors),
+        }
+        if extra:
+            summary.update(extra)
+        return summary
+
+
+_TRACKER_LOCAL = threading.local()
+
+
+def _tracker_stack() -> list[ComputeExecutionStats]:
+    stack = getattr(_TRACKER_LOCAL, "stack", None)
+    if stack is None:
+        stack = []
+        _TRACKER_LOCAL.stack = stack
+    return stack
+
+
+def current_compute_tracker() -> ComputeExecutionStats | None:
+    """Return the innermost active execution tracker on the current thread."""
+    stack = _tracker_stack()
+    return stack[-1] if stack else None
+
+
+@contextmanager
+def track_compute_execution() -> Iterator[ComputeExecutionStats]:
+    """Context manager tracking actual GPU vs CPU kernel executions on this thread.
+
+    Nested scopes merge cleanly into their enclosing scope upon exit without
+    double-counting.
+    """
+    stats = ComputeExecutionStats()
+    stack = _tracker_stack()
+    stack.append(stats)
+    try:
+        yield stats
+    finally:
+        popped = stack.pop()
+        if stack:
+            stack[-1].merge(popped)
+
+
+def _record_gpu_execution(kernel_name: str, backend: str, device_label: str | None) -> None:
+    tracker = current_compute_tracker()
+    if tracker is not None:
+        tracker.record_gpu_op(kernel_name, backend, device_label)
+
+
+def _record_cpu_execution(
+    kernel_name: str,
+    *,
+    reason: str | None = None,
+    below_threshold: bool = False,
+    runtime_error: str | None = None,
+) -> None:
+    tracker = current_compute_tracker()
+    if tracker is not None:
+        tracker.record_cpu_op(
+            kernel_name,
+            reason=reason,
+            below_threshold=below_threshold,
+            runtime_error=runtime_error,
+        )
+
+
+def resolve_gpu_vram_budget_bytes(device: GpuDeviceInfo | None) -> int:
+    """Derive a safe single-operation GPU buffer budget dynamically from VRAM.
+
+    Never hardcodes 8 GB vs 16 GB capacity: allocates up to 5% of queried
+    device VRAM (clamped to [16 MiB, 1024 MiB]) per chunked intermediate buffer.
+    """
+    min_budget = 16 * 1024 * 1024
+    max_budget = 1024 * 1024 * 1024
+    if device is None or device.vram_mb <= 0.0:
+        return 64 * 1024 * 1024
+    budget = int(float(device.vram_mb) * 0.05 * 1024.0 * 1024.0)
+    return max(min_budget, min(max_budget, budget))
+
+
+def resolve_gpu_worker_limit(
+    device: GpuDeviceInfo | None,
+    max_workers: int,
+    *,
+    shared_context: bool = True,
+) -> int:
+    """Derive safe concurrent GPU worker/thread count dynamically from device specs.
+
+    - ``shared_context=True``: threads inside one process sharing a single GPU
+      context (zero extra context VRAM; overlaps host work like SciPy NNLS with
+      GPU launches).
+    - ``shared_context=False``: separate processes each allocating a GPU driver
+      context (~512 MiB conservative per-context headroom, capped by VRAM & CUs).
+    """
+    cap = max(1, int(max_workers))
+    if device is None:
+        return 1
+    cus = max(1, int(device.compute_units))
+    vram_mb = max(0.0, float(device.vram_mb))
+    if shared_context:
+        cu_slots = max(1, min(4, max(2, cus // 6)))
+        vram_slots = max(1, int((vram_mb * 0.5) // 512.0)) if vram_mb > 0.0 else 2
+        return max(1, min(cap, cu_slots, vram_slots, 4))
+    vram_slots = max(1, int((vram_mb * 0.4) // 512.0)) if vram_mb > 0.0 else 1
+    cu_slots = max(1, cus // 6)
+    return max(1, min(cap, vram_slots, cu_slots, 4))
+
+
 class _OpenCLRuntime:
     """Thread-safe cached OpenCL context, queue, and compiled FP64 kernels."""
 
@@ -570,9 +1033,11 @@ class _OpenCLRuntime:
         "gram_ata_fp64",
         "gram_aat_fp64",
         "cosine_transform_fp64",
+        "cosine_transform_reduce_fp64",
         "bootstrap_linear_batch_fp64",
         "pairwise_euclidean_fp64",
         "screen_model_grid_fp64",
+        "screen_model_grid_reduce_fp64",
     )
 
     def __init__(self, platform_index: int, device_index: int) -> None:
@@ -585,6 +1050,14 @@ class _OpenCLRuntime:
         self.device = dev
         self.context = cl.Context([dev])
         self.queue = cl.CommandQueue(self.context)
+        raw_wg = int(getattr(dev, "max_work_group_size", 64) or 64)
+        local_mem = int(getattr(dev, "local_mem_size", 16384) or 16384)
+        max_by_local_mem = max(1, local_mem // 16)  # conservative headroom for FP64 scratch
+        wg = 1
+        limit = min(64, raw_wg, max_by_local_mem)
+        while wg * 2 <= limit:
+            wg *= 2
+        self.reduce_wg_size = max(1, wg)
         with _warnings.catch_warnings():
             _warnings.simplefilter("ignore", cl.CompilerWarning)
             self.program = cl.Program(self.context, _OPENCL_KERNEL_SOURCE).build()
@@ -772,9 +1245,93 @@ def _cpu_info() -> tuple[int, int, str, float]:
     return physical, logical, brand, ram_gb
 
 
+def _available_memory_gb() -> tuple[float, float]:
+    """Return ``(avail_phys_gb, avail_commit_gb)`` dynamically from the OS."""
+    avail_phys = 0.0
+    avail_commit = 0.0
+    try:
+        import psutil
+
+        avail_phys = float(psutil.virtual_memory().available) / (1024.0 ** 3)
+    except Exception:
+        pass
+    if os.name == "nt":
+        try:
+            import ctypes
+
+            class _MEMORYSTATUSEX(ctypes.Structure):
+                _fields_ = [
+                    ("dwLength", ctypes.c_ulong),
+                    ("dwMemoryLoad", ctypes.c_ulong),
+                    ("ullTotalPhys", ctypes.c_ulonglong),
+                    ("ullAvailPhys", ctypes.c_ulonglong),
+                    ("ullTotalPageFile", ctypes.c_ulonglong),
+                    ("ullAvailPageFile", ctypes.c_ulonglong),
+                    ("ullTotalVirtual", ctypes.c_ulonglong),
+                    ("ullAvailVirtual", ctypes.c_ulonglong),
+                    ("ullAvailExtendedVirtual", ctypes.c_ulonglong),
+                ]
+
+            stat = _MEMORYSTATUSEX()
+            stat.dwLength = ctypes.sizeof(stat)
+            if ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(stat)):
+                avail_phys = float(stat.ullAvailPhys) / (1024.0 ** 3)
+                avail_commit = float(stat.ullAvailPageFile) / (1024.0 ** 3)
+        except Exception:
+            pass
+    if avail_commit <= 0.0:
+        avail_commit = avail_phys
+    return avail_phys, avail_commit
+
+
+def resolve_process_pool_workers(
+    workers: int,
+    *,
+    is_auto: bool = True,
+    n_tasks: int | None = None,
+    avail_phys_gb: float | None = None,
+    avail_commit_gb: float | None = None,
+) -> int:
+    """Dynamically cap ``ProcessPoolExecutor`` size using live memory headroom.
+
+    Prevents OS virtual-commit exhaustion (e.g., Windows ``ERROR_COMMITMENT_LIMIT``)
+    when spawning Python scientific worker processes on hosts with active workloads.
+    """
+    resolved = max(1, int(workers))
+    if n_tasks is not None:
+        resolved = max(1, min(resolved, max(1, int(n_tasks))))
+    if not is_auto or resolved <= 1:
+        return resolved
+
+    if avail_phys_gb is None or avail_commit_gb is None:
+        det_phys, det_commit = _available_memory_gb()
+        phys = det_phys if avail_phys_gb is None else float(avail_phys_gb)
+        commit = det_commit if avail_commit_gb is None else float(avail_commit_gb)
+    else:
+        phys = float(avail_phys_gb)
+        commit = float(avail_commit_gb)
+
+    if os.name == "nt":
+        # On Windows, ERROR_COMMITMENT_LIMIT ("paging file too small") is governed
+        # by virtual commit headroom (ullAvailPageFile), whereas ullAvailPhys can
+        # dip transiently due to reclaimable OS standby cache.
+        headroom = commit if commit > 0.0 else phys
+    else:
+        positive = [v for v in (phys, commit) if v > 0.0]
+        headroom = min(positive) if positive else 0.0
+    if headroom > 0.0:
+        reserve_gb = 4.0 if os.name == "nt" else 2.0
+        per_worker_gb = 1.5 if os.name == "nt" else 0.75
+        mem_cap = max(1, int(max(0.0, headroom - reserve_gb) // per_worker_gb))
+        resolved = min(resolved, mem_cap)
+    return max(1, resolved)
+
+
 def _probe_cupy_devices() -> tuple[bool, list[GpuDeviceInfo], list[str]]:
     devices: list[GpuDeviceInfo] = []
     notes: list[str] = []
+    if "cupy" not in sys.modules and importlib.util.find_spec("cupy") is None:
+        return False, devices, notes
     try:
         import cupy as cp  # type: ignore[import-not-found]
     except Exception:
@@ -840,9 +1397,33 @@ def _probe_cupy_devices() -> tuple[bool, list[GpuDeviceInfo], list[str]]:
     return any_ok, devices, notes
 
 
+def _torch_wheel_is_cpu_only() -> bool:
+    """Fast (~3 ms) check avoiding multi-second import of CPU-only PyTorch wheels."""
+    if "torch" in sys.modules:
+        return False
+    spec = importlib.util.find_spec("torch")
+    if spec is None:
+        return True
+    origin = spec.origin
+    if not origin:
+        return False
+    version_file = Path(origin).parent / "version.py"
+    if not version_file.is_file():
+        return False
+    try:
+        text = version_file.read_text(encoding="utf-8", errors="ignore")
+    except OSError:
+        return False
+    has_cuda_none = re.search(r"^\s*cuda(?:\s*:\s*[^=]+)?\s*=\s*None\s*$", text, re.MULTILINE) is not None
+    has_hip_none = re.search(r"^\s*hip(?:\s*:\s*[^=]+)?\s*=\s*None\s*$", text, re.MULTILINE) is not None
+    return has_cuda_none and has_hip_none
+
+
 def _probe_torch_cuda_devices() -> tuple[bool, list[GpuDeviceInfo], list[str]]:
     devices: list[GpuDeviceInfo] = []
     notes: list[str] = []
+    if _torch_wheel_is_cpu_only():
+        return False, devices, notes
     try:
         import torch  # type: ignore[import-not-found]
     except Exception:
@@ -1085,11 +1666,13 @@ def resolve_workers(
     *,
     env: Mapping[str, str] | None = None,
     physical_cores: int | None = None,
+    ram_total_gb: float | None = None,
 ) -> int:
     """Resolve CPU worker count from explicit arg or ``SAXS_WORKERS``.
 
-    ``auto`` uses physical cores (reserving 1-2 cores on high-core CPUs such as
-    Ryzen 9 9950X3D so OS/parent orchestration remains responsive) and clamps to
+    ``auto`` derives workers dynamically from queried physical CPU cores
+    (reserving 1-2 cores on higher-core CPUs so OS/parent orchestration remains
+    responsive) and host RAM budget (~1.5 GiB per worker), then clamps to
     ``n_tasks`` when provided.
     """
     source = env if env is not None else os.environ
@@ -1106,13 +1689,21 @@ def resolve_workers(
     elif isinstance(raw, str):
         text = raw.strip().lower()
         if text == "auto":
-            cores = int(physical_cores) if physical_cores is not None else _cpu_info()[0]
+            if physical_cores is None:
+                cores, _logi, _brand, detected_ram = _cpu_info()
+                eff_ram = ram_total_gb if ram_total_gb is not None else detected_ram
+            else:
+                cores = int(physical_cores)
+                eff_ram = ram_total_gb
             if cores >= 12:
                 resolved = cores - 2
             elif cores >= 6:
                 resolved = cores - 1
             else:
                 resolved = max(1, cores)
+            if eff_ram is not None and float(eff_ram) > 0.0:
+                ram_cap = max(1, int(float(eff_ram) // 1.5))
+                resolved = min(resolved, ram_cap)
         else:
             if not re.fullmatch(r"\d+", text):
                 raise ValueError(f"Invalid workers setting {raw!r}; expected 'auto' or a positive integer.")
@@ -1183,15 +1774,24 @@ def resolve_compute_policy(
     """Resolve effective compute backend, GPU device, and worker count.
 
     Never raises on unavailable or incompatible GPUs; falls back cleanly to CPU
-    with an explicit ``fallback_reason``.
+    with an explicit ``fallback_reason``. When ``backend='cpu'``, returns
+    immediately without probing GPU drivers or compiling OpenCL kernels.
     """
     req_backend = normalize_compute_backend(backend, env=env)
     req_gpu = normalize_gpu_device_selector(gpu_device, env=env)
-    caps = capabilities if capabilities is not None else detect_compute_capabilities()
-    eff_workers = resolve_workers(workers, n_tasks=n_tasks, env=env, physical_cores=caps.cpu_physical_cores)
     workers_req: int | str = workers if workers is not None else (env or os.environ).get(ENV_WORKERS, "auto")
 
     if req_backend == "cpu":
+        if capabilities is not None:
+            eff_workers = resolve_workers(
+                workers,
+                n_tasks=n_tasks,
+                env=env,
+                physical_cores=capabilities.cpu_physical_cores,
+                ram_total_gb=capabilities.ram_total_gb,
+            )
+        else:
+            eff_workers = resolve_workers(workers, n_tasks=n_tasks, env=env)
         return ComputePolicy(
             requested_backend=req_backend,
             resolved_backend="cpu",
@@ -1203,6 +1803,15 @@ def resolve_compute_policy(
             fallback_reason=None,
             fp64_available=True,
         )
+
+    caps = capabilities if capabilities is not None else detect_compute_capabilities()
+    eff_workers = resolve_workers(
+        workers,
+        n_tasks=n_tasks,
+        env=env,
+        physical_cores=caps.cpu_physical_cores,
+        ram_total_gb=caps.ram_total_gb,
+    )
 
     allowed_backends = {
         "auto": {"cupy", "torch", "opencl"},
@@ -1284,15 +1893,17 @@ def _should_use_gpu(
     backend: str | None = None,
     gpu_device: str | None = None,
     force_gpu: bool = False,
-) -> tuple[bool, ComputePolicy]:
+) -> tuple[bool, ComputePolicy | None, str | None]:
     req = normalize_compute_backend(backend)
     if req == "cpu" and not force_gpu:
-        return False, resolve_compute_policy("cpu", gpu_device)
+        return False, None, "cpu_requested"
     if not force_gpu and work_size < threshold:
-        return False, resolve_compute_policy("cpu", gpu_device)
+        return False, None, "below_gpu_threshold"
     effective_req = "gpu" if (force_gpu and req == "cpu") else req
     policy = resolve_compute_policy(effective_req, gpu_device)
-    return policy.resolved_backend in {"cupy", "torch", "opencl"} and policy.selected_gpu is not None, policy
+    if policy.resolved_backend in {"cupy", "torch", "opencl"} and policy.selected_gpu is not None:
+        return True, policy, None
+    return False, policy, policy.fallback_reason or "no_usable_gpu"
 
 
 # ---------------------------------------------------------------------------
@@ -1322,64 +1933,79 @@ def gpu_sinc_kernel(
     if n_q == 0 or n_r == 0:
         return np.empty((n_q, n_r), dtype=np.float64)
 
-    use_gpu, policy = _should_use_gpu(
+    use_gpu, policy, cpu_reason = _should_use_gpu(
         n_q * n_r,
         GPU_SINC_MIN_ELEMENTS,
         backend=backend,
         gpu_device=gpu_device,
         force_gpu=force_gpu,
     )
-    if use_gpu and policy.selected_gpu is not None and np.all(np.isfinite(q_arr)) and np.all(np.isfinite(r_arr)):
-        try:
-            dev = policy.selected_gpu
-            if policy.resolved_backend == "cupy":
-                import cupy as cp  # type: ignore[import-not-found]
+    runtime_error: str | None = None
+    if use_gpu and policy is not None and policy.selected_gpu is not None:
+        if np.all(np.isfinite(q_arr)) and np.all(np.isfinite(r_arr)):
+            try:
+                dev = policy.selected_gpu
+                if policy.resolved_backend == "cupy":
+                    import cupy as cp  # type: ignore[import-not-found]
 
-                with cp.cuda.Device(dev.device_index):
-                    q_g = cp.asarray(q_arr)
-                    r_g = cp.asarray(r_arr)
-                    qr = cp.outer(q_g, r_g)
-                    out = cp.where(cp.abs(qr) > 1e-12, cp.sin(qr) / cp.where(cp.abs(qr) > 1e-12, qr, 1.0), 1.0)
+                    with cp.cuda.Device(dev.device_index):
+                        q_g = cp.asarray(q_arr)
+                        r_g = cp.asarray(r_arr)
+                        qr = cp.outer(q_g, r_g)
+                        out = cp.where(cp.abs(qr) > 1e-12, cp.sin(qr) / cp.where(cp.abs(qr) > 1e-12, qr, 1.0), 1.0)
+                        if scale != 1.0:
+                            out *= scale
+                        res = cp.asnumpy(out)
+                    _record_gpu_execution("sinc_kernel", policy.resolved_backend, policy.gpu_device_label)
+                    return res
+                if policy.resolved_backend == "torch":
+                    import torch  # type: ignore[import-not-found]
+
+                    device_str = f"cuda:{dev.device_index}"
+                    q_t = torch.as_tensor(q_arr, dtype=torch.float64, device=device_str)
+                    r_t = torch.as_tensor(r_arr, dtype=torch.float64, device=device_str)
+                    qr = torch.outer(q_t, r_t)
+                    safe_qr = torch.where(torch.abs(qr) > 1e-12, qr, torch.ones_like(qr))
+                    out = torch.where(torch.abs(qr) > 1e-12, torch.sin(safe_qr) / safe_qr, torch.ones_like(qr))
                     if scale != 1.0:
-                        out *= scale
-                    return cp.asnumpy(out)
-            if policy.resolved_backend == "torch":
-                import torch  # type: ignore[import-not-found]
+                        out = out * scale
+                    res = out.cpu().numpy()
+                    _record_gpu_execution("sinc_kernel", policy.resolved_backend, policy.gpu_device_label)
+                    return res
+                if policy.resolved_backend == "opencl" and dev.platform_index is not None:
+                    rt = _get_opencl_runtime(dev.platform_index, dev.device_index)
+                    cl = rt.cl
+                    out = np.empty((n_q, n_r), dtype=np.float64)
+                    with rt.lock:
+                        mf = cl.mem_flags
+                        q_buf = cl.Buffer(rt.context, mf.READ_ONLY | mf.COPY_HOST_PTR, hostbuf=q_arr)
+                        r_buf = cl.Buffer(rt.context, mf.READ_ONLY | mf.COPY_HOST_PTR, hostbuf=r_arr)
+                        out_buf = cl.Buffer(rt.context, mf.WRITE_ONLY, out.nbytes)
+                        rt.kernels["sinc_kernel_matrix"](
+                            rt.queue,
+                            (n_q * n_r,),
+                            None,
+                            q_buf,
+                            r_buf,
+                            out_buf,
+                            np.int32(n_q),
+                            np.int32(n_r),
+                            np.float64(scale),
+                        )
+                        cl.enqueue_copy(rt.queue, out, out_buf).wait()
+                    _record_gpu_execution("sinc_kernel", policy.resolved_backend, policy.gpu_device_label)
+                    return out
+            except Exception as exc:
+                runtime_error = f"runtime_gpu_fallback:sinc_kernel:{type(exc).__name__}: {exc}"
+        else:
+            cpu_reason = "non_finite_input"
 
-                device_str = f"cuda:{dev.device_index}"
-                q_t = torch.as_tensor(q_arr, dtype=torch.float64, device=device_str)
-                r_t = torch.as_tensor(r_arr, dtype=torch.float64, device=device_str)
-                qr = torch.outer(q_t, r_t)
-                safe_qr = torch.where(torch.abs(qr) > 1e-12, qr, torch.ones_like(qr))
-                out = torch.where(torch.abs(qr) > 1e-12, torch.sin(safe_qr) / safe_qr, torch.ones_like(qr))
-                if scale != 1.0:
-                    out = out * scale
-                return out.cpu().numpy()
-            if policy.resolved_backend == "opencl" and dev.platform_index is not None:
-                rt = _get_opencl_runtime(dev.platform_index, dev.device_index)
-                cl = rt.cl
-                out = np.empty((n_q, n_r), dtype=np.float64)
-                with rt.lock:
-                    mf = cl.mem_flags
-                    q_buf = cl.Buffer(rt.context, mf.READ_ONLY | mf.COPY_HOST_PTR, hostbuf=q_arr)
-                    r_buf = cl.Buffer(rt.context, mf.READ_ONLY | mf.COPY_HOST_PTR, hostbuf=r_arr)
-                    out_buf = cl.Buffer(rt.context, mf.WRITE_ONLY, out.nbytes)
-                    rt.kernels["sinc_kernel_matrix"](
-                        rt.queue,
-                        (n_q * n_r,),
-                        None,
-                        q_buf,
-                        r_buf,
-                        out_buf,
-                        np.int32(n_q),
-                        np.int32(n_r),
-                        np.float64(scale),
-                    )
-                    cl.enqueue_copy(rt.queue, out, out_buf).wait()
-                return out
-        except Exception:
-            pass
-
+    _record_cpu_execution(
+        "sinc_kernel",
+        reason=cpu_reason,
+        below_threshold=(cpu_reason == "below_gpu_threshold"),
+        runtime_error=runtime_error,
+    )
     with np.errstate(over="ignore", divide="ignore", invalid="ignore"):
         qr = np.outer(q_arr, r_arr)
         kernel = np.ones_like(qr)
@@ -1404,43 +2030,59 @@ def gpu_matvec(
     if a_arr.ndim != 2 or a_arr.shape[1] != x_arr.size:
         raise ValueError("Incompatible shapes for matrix-vector product")
     m, n = a_arr.shape
-    use_gpu, policy = _should_use_gpu(
+    use_gpu, policy, cpu_reason = _should_use_gpu(
         m * n,
-        GPU_SINC_MIN_ELEMENTS,
+        GPU_MATVEC_MIN_ELEMENTS,
         backend=backend,
         gpu_device=gpu_device,
         force_gpu=force_gpu,
     )
-    if use_gpu and policy.selected_gpu is not None and np.all(np.isfinite(a_arr)) and np.all(np.isfinite(x_arr)):
-        try:
-            dev = policy.selected_gpu
-            if policy.resolved_backend == "cupy":
-                import cupy as cp  # type: ignore[import-not-found]
+    runtime_error: str | None = None
+    if use_gpu and policy is not None and policy.selected_gpu is not None:
+        if np.all(np.isfinite(a_arr)) and np.all(np.isfinite(x_arr)):
+            try:
+                dev = policy.selected_gpu
+                if policy.resolved_backend == "cupy":
+                    import cupy as cp  # type: ignore[import-not-found]
 
-                with cp.cuda.Device(dev.device_index):
-                    return cp.asnumpy(cp.asarray(a_arr) @ cp.asarray(x_arr))
-            if policy.resolved_backend == "torch":
-                import torch  # type: ignore[import-not-found]
+                    with cp.cuda.Device(dev.device_index):
+                        res = cp.asnumpy(cp.asarray(a_arr) @ cp.asarray(x_arr))
+                    _record_gpu_execution("matvec", policy.resolved_backend, policy.gpu_device_label)
+                    return res
+                if policy.resolved_backend == "torch":
+                    import torch  # type: ignore[import-not-found]
 
-                device_str = f"cuda:{dev.device_index}"
-                return (
-                    torch.as_tensor(a_arr, dtype=torch.float64, device=device_str)
-                    @ torch.as_tensor(x_arr, dtype=torch.float64, device=device_str)
-                ).cpu().numpy()
-            if policy.resolved_backend == "opencl" and dev.platform_index is not None:
-                rt = _get_opencl_runtime(dev.platform_index, dev.device_index)
-                cl = rt.cl
-                y = np.empty(m, dtype=np.float64)
-                with rt.lock:
-                    mf = cl.mem_flags
-                    a_buf = cl.Buffer(rt.context, mf.READ_ONLY | mf.COPY_HOST_PTR, hostbuf=a_arr)
-                    x_buf = cl.Buffer(rt.context, mf.READ_ONLY | mf.COPY_HOST_PTR, hostbuf=x_arr)
-                    y_buf = cl.Buffer(rt.context, mf.WRITE_ONLY, y.nbytes)
-                    rt.kernels["matvec_fp64"](rt.queue, (m,), None, a_buf, x_buf, y_buf, np.int32(m), np.int32(n))
-                    cl.enqueue_copy(rt.queue, y, y_buf).wait()
-                return y
-        except Exception:
-            pass
+                    device_str = f"cuda:{dev.device_index}"
+                    res = (
+                        torch.as_tensor(a_arr, dtype=torch.float64, device=device_str)
+                        @ torch.as_tensor(x_arr, dtype=torch.float64, device=device_str)
+                    ).cpu().numpy()
+                    _record_gpu_execution("matvec", policy.resolved_backend, policy.gpu_device_label)
+                    return res
+                if policy.resolved_backend == "opencl" and dev.platform_index is not None:
+                    rt = _get_opencl_runtime(dev.platform_index, dev.device_index)
+                    cl = rt.cl
+                    y = np.empty(m, dtype=np.float64)
+                    with rt.lock:
+                        mf = cl.mem_flags
+                        a_buf = cl.Buffer(rt.context, mf.READ_ONLY | mf.COPY_HOST_PTR, hostbuf=a_arr)
+                        x_buf = cl.Buffer(rt.context, mf.READ_ONLY | mf.COPY_HOST_PTR, hostbuf=x_arr)
+                        y_buf = cl.Buffer(rt.context, mf.WRITE_ONLY, y.nbytes)
+                        rt.kernels["matvec_fp64"](rt.queue, (m,), None, a_buf, x_buf, y_buf, np.int32(m), np.int32(n))
+                        cl.enqueue_copy(rt.queue, y, y_buf).wait()
+                    _record_gpu_execution("matvec", policy.resolved_backend, policy.gpu_device_label)
+                    return y
+            except Exception as exc:
+                runtime_error = f"runtime_gpu_fallback:matvec:{type(exc).__name__}: {exc}"
+        else:
+            cpu_reason = "non_finite_input"
+
+    _record_cpu_execution(
+        "matvec",
+        reason=cpu_reason,
+        below_threshold=(cpu_reason == "below_gpu_threshold"),
+        runtime_error=runtime_error,
+    )
     with np.errstate(over="ignore", invalid="ignore"):
         return a_arr @ x_arr
 
@@ -1459,50 +2101,66 @@ def gpu_normal_equations(
     if a_arr.ndim != 2 or a_arr.shape[0] != b_arr.size:
         raise ValueError("Incompatible shapes for normal equations")
     m, n = a_arr.shape
-    use_gpu, policy = _should_use_gpu(
-        m * n,
-        GPU_SINC_MIN_ELEMENTS,
+    use_gpu, policy, cpu_reason = _should_use_gpu(
+        m * n * max(1, n),
+        GPU_NORMAL_EQ_MIN_OPS,
         backend=backend,
         gpu_device=gpu_device,
         force_gpu=force_gpu,
     )
-    if use_gpu and policy.selected_gpu is not None and np.all(np.isfinite(a_arr)) and np.all(np.isfinite(b_arr)):
-        try:
-            dev = policy.selected_gpu
-            if policy.resolved_backend == "cupy":
-                import cupy as cp  # type: ignore[import-not-found]
+    runtime_error: str | None = None
+    if use_gpu and policy is not None and policy.selected_gpu is not None:
+        if np.all(np.isfinite(a_arr)) and np.all(np.isfinite(b_arr)):
+            try:
+                dev = policy.selected_gpu
+                if policy.resolved_backend == "cupy":
+                    import cupy as cp  # type: ignore[import-not-found]
 
-                with cp.cuda.Device(dev.device_index):
-                    ag = cp.asarray(a_arr)
-                    bg = cp.asarray(b_arr)
-                    return cp.asnumpy(ag.T @ ag), cp.asnumpy(ag.T @ bg)
-            if policy.resolved_backend == "torch":
-                import torch  # type: ignore[import-not-found]
+                    with cp.cuda.Device(dev.device_index):
+                        ag = cp.asarray(a_arr)
+                        bg = cp.asarray(b_arr)
+                        res = cp.asnumpy(ag.T @ ag), cp.asnumpy(ag.T @ bg)
+                    _record_gpu_execution("normal_equations", policy.resolved_backend, policy.gpu_device_label)
+                    return res
+                if policy.resolved_backend == "torch":
+                    import torch  # type: ignore[import-not-found]
 
-                device_str = f"cuda:{dev.device_index}"
-                at = torch.as_tensor(a_arr, dtype=torch.float64, device=device_str)
-                bt = torch.as_tensor(b_arr, dtype=torch.float64, device=device_str)
-                return (at.T @ at).cpu().numpy(), (at.T @ bt).cpu().numpy()
-            if policy.resolved_backend == "opencl" and dev.platform_index is not None:
-                rt = _get_opencl_runtime(dev.platform_index, dev.device_index)
-                cl = rt.cl
-                ata = np.empty((n, n), dtype=np.float64)
-                atb = np.empty(n, dtype=np.float64)
-                a_t = np.ascontiguousarray(a_arr.T)
-                with rt.lock:
-                    mf = cl.mem_flags
-                    a_buf = cl.Buffer(rt.context, mf.READ_ONLY | mf.COPY_HOST_PTR, hostbuf=a_arr)
-                    ata_buf = cl.Buffer(rt.context, mf.WRITE_ONLY, ata.nbytes)
-                    rt.kernels["gram_ata_fp64"](rt.queue, (n * n,), None, a_buf, ata_buf, np.int32(m), np.int32(n))
-                    at_buf = cl.Buffer(rt.context, mf.READ_ONLY | mf.COPY_HOST_PTR, hostbuf=a_t)
-                    b_buf = cl.Buffer(rt.context, mf.READ_ONLY | mf.COPY_HOST_PTR, hostbuf=b_arr)
-                    atb_buf = cl.Buffer(rt.context, mf.WRITE_ONLY, atb.nbytes)
-                    rt.kernels["matvec_fp64"](rt.queue, (n,), None, at_buf, b_buf, atb_buf, np.int32(n), np.int32(m))
-                    cl.enqueue_copy(rt.queue, ata, ata_buf)
-                    cl.enqueue_copy(rt.queue, atb, atb_buf).wait()
-                return ata, atb
-        except Exception:
-            pass
+                    device_str = f"cuda:{dev.device_index}"
+                    at = torch.as_tensor(a_arr, dtype=torch.float64, device=device_str)
+                    bt = torch.as_tensor(b_arr, dtype=torch.float64, device=device_str)
+                    res = (at.T @ at).cpu().numpy(), (at.T @ bt).cpu().numpy()
+                    _record_gpu_execution("normal_equations", policy.resolved_backend, policy.gpu_device_label)
+                    return res
+                if policy.resolved_backend == "opencl" and dev.platform_index is not None:
+                    rt = _get_opencl_runtime(dev.platform_index, dev.device_index)
+                    cl = rt.cl
+                    ata = np.empty((n, n), dtype=np.float64)
+                    atb = np.empty(n, dtype=np.float64)
+                    a_t = np.ascontiguousarray(a_arr.T)
+                    with rt.lock:
+                        mf = cl.mem_flags
+                        a_buf = cl.Buffer(rt.context, mf.READ_ONLY | mf.COPY_HOST_PTR, hostbuf=a_arr)
+                        ata_buf = cl.Buffer(rt.context, mf.WRITE_ONLY, ata.nbytes)
+                        rt.kernels["gram_ata_fp64"](rt.queue, (n * n,), None, a_buf, ata_buf, np.int32(m), np.int32(n))
+                        at_buf = cl.Buffer(rt.context, mf.READ_ONLY | mf.COPY_HOST_PTR, hostbuf=a_t)
+                        b_buf = cl.Buffer(rt.context, mf.READ_ONLY | mf.COPY_HOST_PTR, hostbuf=b_arr)
+                        atb_buf = cl.Buffer(rt.context, mf.WRITE_ONLY, atb.nbytes)
+                        rt.kernels["matvec_fp64"](rt.queue, (n,), None, at_buf, b_buf, atb_buf, np.int32(n), np.int32(m))
+                        cl.enqueue_copy(rt.queue, ata, ata_buf)
+                        cl.enqueue_copy(rt.queue, atb, atb_buf).wait()
+                    _record_gpu_execution("normal_equations", policy.resolved_backend, policy.gpu_device_label)
+                    return ata, atb
+            except Exception as exc:
+                runtime_error = f"runtime_gpu_fallback:normal_equations:{type(exc).__name__}: {exc}"
+        else:
+            cpu_reason = "non_finite_input"
+
+    _record_cpu_execution(
+        "normal_equations",
+        reason=cpu_reason,
+        below_threshold=(cpu_reason == "below_gpu_threshold"),
+        runtime_error=runtime_error,
+    )
     with np.errstate(over="ignore", invalid="ignore"):
         return a_arr.T @ a_arr, a_arr.T @ b_arr
 
@@ -1562,70 +2220,101 @@ def gpu_cosine_transform(
 
     inv_denom = 1.0 / norm_denom
     n_q, n_r = int(q_arr.size), int(r_arr.size)
-    use_gpu, policy = _should_use_gpu(
+    use_gpu, policy, cpu_reason = _should_use_gpu(
         n_q * n_r,
         GPU_COSINE_MIN_ELEMENTS,
         backend=backend,
         gpu_device=gpu_device,
         force_gpu=force_gpu,
     )
-    if use_gpu and policy.selected_gpu is not None and np.all(np.isfinite(q_arr)) and np.all(np.isfinite(r_arr)):
-        try:
-            dev = policy.selected_gpu
-            if policy.resolved_backend == "cupy":
-                import cupy as cp  # type: ignore[import-not-found]
+    runtime_error: str | None = None
+    if use_gpu and policy is not None and policy.selected_gpu is not None:
+        if np.all(np.isfinite(q_arr)) and np.all(np.isfinite(r_arr)):
+            try:
+                dev = policy.selected_gpu
+                vram_budget_elems = max(1, resolve_gpu_vram_budget_bytes(dev) // 8)
+                if policy.resolved_backend == "cupy":
+                    import cupy as cp  # type: ignore[import-not-found]
 
-                with cp.cuda.Device(dev.device_index):
-                    q_g = cp.asarray(q_arr)
-                    wt_g = cp.asarray(weighted_trap)
-                    r_g = cp.asarray(r_arr)
-                    # Chunk over r if matrix would exceed ~64 MiB.
-                    chunk = max(1, min(n_r, (8_000_000) // max(1, n_q)))
-                    out_g = cp.empty(n_r, dtype=cp.float64)
+                    with cp.cuda.Device(dev.device_index):
+                        q_g = cp.asarray(q_arr)
+                        wt_g = cp.asarray(weighted_trap)
+                        r_g = cp.asarray(r_arr)
+                        chunk = max(1, min(n_r, vram_budget_elems // max(1, n_q)))
+                        out_g = cp.empty(n_r, dtype=cp.float64)
+                        for start in range(0, n_r, chunk):
+                            stop = min(n_r, start + chunk)
+                            out_g[start:stop] = (cp.cos(cp.outer(r_g[start:stop], q_g)) @ wt_g) * inv_denom
+                        res = cp.asnumpy(out_g)
+                    _record_gpu_execution("cosine_transform", policy.resolved_backend, policy.gpu_device_label)
+                    return res, norm_denom
+                if policy.resolved_backend == "torch":
+                    import torch  # type: ignore[import-not-found]
+
+                    device_str = f"cuda:{dev.device_index}"
+                    q_t = torch.as_tensor(q_arr, dtype=torch.float64, device=device_str)
+                    wt_t = torch.as_tensor(weighted_trap, dtype=torch.float64, device=device_str)
+                    r_t = torch.as_tensor(r_arr, dtype=torch.float64, device=device_str)
+                    chunk = max(1, min(n_r, vram_budget_elems // max(1, n_q)))
+                    out_t = torch.empty(n_r, dtype=torch.float64, device=device_str)
                     for start in range(0, n_r, chunk):
                         stop = min(n_r, start + chunk)
-                        out_g[start:stop] = (cp.cos(cp.outer(r_g[start:stop], q_g)) @ wt_g) * inv_denom
-                    return cp.asnumpy(out_g), norm_denom
-            if policy.resolved_backend == "torch":
-                import torch  # type: ignore[import-not-found]
+                        out_t[start:stop] = (torch.cos(torch.outer(r_t[start:stop], q_t)) @ wt_t) * inv_denom
+                    res = out_t.cpu().numpy()
+                    _record_gpu_execution("cosine_transform", policy.resolved_backend, policy.gpu_device_label)
+                    return res, norm_denom
+                if policy.resolved_backend == "opencl" and dev.platform_index is not None:
+                    rt = _get_opencl_runtime(dev.platform_index, dev.device_index)
+                    cl = rt.cl
+                    gamma = np.empty(n_r, dtype=np.float64)
+                    with rt.lock:
+                        mf = cl.mem_flags
+                        q_buf = cl.Buffer(rt.context, mf.READ_ONLY | mf.COPY_HOST_PTR, hostbuf=q_arr)
+                        wt_buf = cl.Buffer(rt.context, mf.READ_ONLY | mf.COPY_HOST_PTR, hostbuf=weighted_trap)
+                        r_buf = cl.Buffer(rt.context, mf.READ_ONLY | mf.COPY_HOST_PTR, hostbuf=r_arr)
+                        g_buf = cl.Buffer(rt.context, mf.WRITE_ONLY, gamma.nbytes)
+                        wg = rt.reduce_wg_size
+                        if wg >= 2 and n_q >= 128:
+                            rt.kernels["cosine_transform_reduce_fp64"](
+                                rt.queue,
+                                (n_r * wg,),
+                                (wg,),
+                                q_buf,
+                                wt_buf,
+                                r_buf,
+                                g_buf,
+                                np.int32(n_q),
+                                np.int32(n_r),
+                                np.float64(inv_denom),
+                                cl.LocalMemory(wg * 8),
+                            )
+                        else:
+                            rt.kernels["cosine_transform_fp64"](
+                                rt.queue,
+                                (n_r,),
+                                None,
+                                q_buf,
+                                wt_buf,
+                                r_buf,
+                                g_buf,
+                                np.int32(n_q),
+                                np.int32(n_r),
+                                np.float64(inv_denom),
+                            )
+                        cl.enqueue_copy(rt.queue, gamma, g_buf).wait()
+                    _record_gpu_execution("cosine_transform", policy.resolved_backend, policy.gpu_device_label)
+                    return gamma, norm_denom
+            except Exception as exc:
+                runtime_error = f"runtime_gpu_fallback:cosine_transform:{type(exc).__name__}: {exc}"
+        else:
+            cpu_reason = "non_finite_input"
 
-                device_str = f"cuda:{dev.device_index}"
-                q_t = torch.as_tensor(q_arr, dtype=torch.float64, device=device_str)
-                wt_t = torch.as_tensor(weighted_trap, dtype=torch.float64, device=device_str)
-                r_t = torch.as_tensor(r_arr, dtype=torch.float64, device=device_str)
-                chunk = max(1, min(n_r, (8_000_000) // max(1, n_q)))
-                out_t = torch.empty(n_r, dtype=torch.float64, device=device_str)
-                for start in range(0, n_r, chunk):
-                    stop = min(n_r, start + chunk)
-                    out_t[start:stop] = (torch.cos(torch.outer(r_t[start:stop], q_t)) @ wt_t) * inv_denom
-                return out_t.cpu().numpy(), norm_denom
-            if policy.resolved_backend == "opencl" and dev.platform_index is not None:
-                rt = _get_opencl_runtime(dev.platform_index, dev.device_index)
-                cl = rt.cl
-                gamma = np.empty(n_r, dtype=np.float64)
-                with rt.lock:
-                    mf = cl.mem_flags
-                    q_buf = cl.Buffer(rt.context, mf.READ_ONLY | mf.COPY_HOST_PTR, hostbuf=q_arr)
-                    wt_buf = cl.Buffer(rt.context, mf.READ_ONLY | mf.COPY_HOST_PTR, hostbuf=weighted_trap)
-                    r_buf = cl.Buffer(rt.context, mf.READ_ONLY | mf.COPY_HOST_PTR, hostbuf=r_arr)
-                    g_buf = cl.Buffer(rt.context, mf.WRITE_ONLY, gamma.nbytes)
-                    rt.kernels["cosine_transform_fp64"](
-                        rt.queue,
-                        (n_r,),
-                        None,
-                        q_buf,
-                        wt_buf,
-                        r_buf,
-                        g_buf,
-                        np.int32(n_q),
-                        np.int32(n_r),
-                        np.float64(inv_denom),
-                    )
-                    cl.enqueue_copy(rt.queue, gamma, g_buf).wait()
-                return gamma, norm_denom
-        except Exception:
-            pass
-
+    _record_cpu_execution(
+        "cosine_transform",
+        reason=cpu_reason,
+        below_threshold=(cpu_reason == "below_gpu_threshold"),
+        runtime_error=runtime_error,
+    )
     # Vectorized chunked CPU fallback (identical to trapezoidal rule without Python per-r overhead).
     gamma_cpu = np.full(n_r, np.nan, dtype=np.float64)
     chunk = max(1, min(n_r, 4_000_000 // max(1, n_q)))
@@ -1690,14 +2379,15 @@ def gpu_bootstrap_linear_batch(
     else:
         w_arr = np.ones(1, dtype=np.float64)
 
-    use_gpu, policy = _should_use_gpu(
+    use_gpu, policy, cpu_reason = _should_use_gpu(
         n_samples * n_points,
         GPU_BOOTSTRAP_MIN_ELEMENTS,
         backend=backend,
         gpu_device=gpu_device,
         force_gpu=force_gpu,
     )
-    if use_gpu and policy.selected_gpu is not None:
+    runtime_error: str | None = None
+    if use_gpu and policy is not None and policy.selected_gpu is not None:
         try:
             dev = policy.selected_gpu
             if policy.resolved_backend == "cupy":
@@ -1727,7 +2417,9 @@ def gpu_bootstrap_linear_batch(
                     sse = cp.sum(wg * resid * resid, axis=1)
                     y_tol = 1e-24 * sw * cp.maximum(1.0, my * my)
                     r2 = cp.where(valid, cp.where(syy > y_tol, 1.0 - sse / cp.where(syy > y_tol, syy, 1.0), 1.0), cp.nan)
-                    return cp.asnumpy(slopes), cp.asnumpy(intercepts), cp.asnumpy(r2)
+                    res = cp.asnumpy(slopes), cp.asnumpy(intercepts), cp.asnumpy(r2)
+                _record_gpu_execution("bootstrap_linear_batch", policy.resolved_backend, policy.gpu_device_label)
+                return res
             if policy.resolved_backend == "torch":
                 import torch  # type: ignore[import-not-found]
 
@@ -1759,7 +2451,9 @@ def gpu_bootstrap_linear_batch(
                 y_tol = 1e-24 * sw * torch.clamp(my * my, min=1.0)
                 safe_syy = torch.where(syy > y_tol, syy, torch.ones_like(syy))
                 r2 = torch.where(valid, torch.where(syy > y_tol, 1.0 - sse / safe_syy, torch.ones_like(syy)), nan_t)
-                return slopes.cpu().numpy(), intercepts.cpu().numpy(), r2.cpu().numpy()
+                res = slopes.cpu().numpy(), intercepts.cpu().numpy(), r2.cpu().numpy()
+                _record_gpu_execution("bootstrap_linear_batch", policy.resolved_backend, policy.gpu_device_label)
+                return res
             if policy.resolved_backend == "opencl" and dev.platform_index is not None:
                 rt = _get_opencl_runtime(dev.platform_index, dev.device_index)
                 cl = rt.cl
@@ -1793,10 +2487,17 @@ def gpu_bootstrap_linear_batch(
                     cl.enqueue_copy(rt.queue, slopes, s_buf)
                     cl.enqueue_copy(rt.queue, intercepts, c_buf)
                     cl.enqueue_copy(rt.queue, r2, r_buf).wait()
+                _record_gpu_execution("bootstrap_linear_batch", policy.resolved_backend, policy.gpu_device_label)
                 return slopes, intercepts, r2
-        except Exception:
-            pass
+        except Exception as exc:
+            runtime_error = f"runtime_gpu_fallback:bootstrap_linear_batch:{type(exc).__name__}: {exc}"
 
+    _record_cpu_execution(
+        "bootstrap_linear_batch",
+        reason=cpu_reason,
+        below_threshold=(cpu_reason == "below_gpu_threshold"),
+        runtime_error=runtime_error,
+    )
     # Vectorized NumPy FP64 fallback
     xs = x_arr[idx_arr]
     ys = y_arr[idx_arr]
@@ -1845,56 +2546,71 @@ def gpu_pairwise_distances(
     if n_x == 0 or n_y == 0:
         return np.empty((n_x, n_y), dtype=np.float64)
 
-    use_gpu, policy = _should_use_gpu(
+    use_gpu, policy, cpu_reason = _should_use_gpu(
         n_x * n_y * max(1, dim),
         GPU_PAIRWISE_MIN_OPS,
         backend=backend,
         gpu_device=gpu_device,
         force_gpu=force_gpu,
     )
-    if use_gpu and policy.selected_gpu is not None and np.all(np.isfinite(x_arr)) and np.all(np.isfinite(y_arr)):
-        try:
-            dev = policy.selected_gpu
-            if policy.resolved_backend == "cupy":
-                import cupy as cp  # type: ignore[import-not-found]
+    runtime_error: str | None = None
+    if use_gpu and policy is not None and policy.selected_gpu is not None:
+        if np.all(np.isfinite(x_arr)) and np.all(np.isfinite(y_arr)):
+            try:
+                dev = policy.selected_gpu
+                if policy.resolved_backend == "cupy":
+                    import cupy as cp  # type: ignore[import-not-found]
 
-                with cp.cuda.Device(dev.device_index):
-                    xg = cp.asarray(x_arr)
-                    yg = cp.asarray(y_arr)
-                    diff = xg[:, None, :] - yg[None, :, :]
-                    return cp.asnumpy(cp.sqrt(cp.sum(diff * diff, axis=2)))
-            if policy.resolved_backend == "torch":
-                import torch  # type: ignore[import-not-found]
+                    with cp.cuda.Device(dev.device_index):
+                        xg = cp.asarray(x_arr)
+                        yg = cp.asarray(y_arr)
+                        diff = xg[:, None, :] - yg[None, :, :]
+                        res = cp.asnumpy(cp.sqrt(cp.sum(diff * diff, axis=2)))
+                    _record_gpu_execution("pairwise_distances", policy.resolved_backend, policy.gpu_device_label)
+                    return res
+                if policy.resolved_backend == "torch":
+                    import torch  # type: ignore[import-not-found]
 
-                device_str = f"cuda:{dev.device_index}"
-                xt = torch.as_tensor(x_arr, dtype=torch.float64, device=device_str)
-                yt = torch.as_tensor(y_arr, dtype=torch.float64, device=device_str)
-                return torch.cdist(xt, yt, p=2.0).cpu().numpy()
-            if policy.resolved_backend == "opencl" and dev.platform_index is not None:
-                rt = _get_opencl_runtime(dev.platform_index, dev.device_index)
-                cl = rt.cl
-                dist = np.empty((n_x, n_y), dtype=np.float64)
-                with rt.lock:
-                    mf = cl.mem_flags
-                    x_buf = cl.Buffer(rt.context, mf.READ_ONLY | mf.COPY_HOST_PTR, hostbuf=x_arr)
-                    y_buf = cl.Buffer(rt.context, mf.READ_ONLY | mf.COPY_HOST_PTR, hostbuf=y_arr)
-                    d_buf = cl.Buffer(rt.context, mf.WRITE_ONLY, dist.nbytes)
-                    rt.kernels["pairwise_euclidean_fp64"](
-                        rt.queue,
-                        (n_x * n_y,),
-                        None,
-                        x_buf,
-                        y_buf,
-                        d_buf,
-                        np.int32(n_x),
-                        np.int32(n_y),
-                        np.int32(dim),
-                    )
-                    cl.enqueue_copy(rt.queue, dist, d_buf).wait()
-                return dist
-        except Exception:
-            pass
+                    device_str = f"cuda:{dev.device_index}"
+                    xt = torch.as_tensor(x_arr, dtype=torch.float64, device=device_str)
+                    yt = torch.as_tensor(y_arr, dtype=torch.float64, device=device_str)
+                    res = torch.cdist(xt, yt, p=2.0).cpu().numpy()
+                    _record_gpu_execution("pairwise_distances", policy.resolved_backend, policy.gpu_device_label)
+                    return res
+                if policy.resolved_backend == "opencl" and dev.platform_index is not None:
+                    rt = _get_opencl_runtime(dev.platform_index, dev.device_index)
+                    cl = rt.cl
+                    dist = np.empty((n_x, n_y), dtype=np.float64)
+                    with rt.lock:
+                        mf = cl.mem_flags
+                        x_buf = cl.Buffer(rt.context, mf.READ_ONLY | mf.COPY_HOST_PTR, hostbuf=x_arr)
+                        y_buf = cl.Buffer(rt.context, mf.READ_ONLY | mf.COPY_HOST_PTR, hostbuf=y_arr)
+                        d_buf = cl.Buffer(rt.context, mf.WRITE_ONLY, dist.nbytes)
+                        rt.kernels["pairwise_euclidean_fp64"](
+                            rt.queue,
+                            (n_x * n_y,),
+                            None,
+                            x_buf,
+                            y_buf,
+                            d_buf,
+                            np.int32(n_x),
+                            np.int32(n_y),
+                            np.int32(dim),
+                        )
+                        cl.enqueue_copy(rt.queue, dist, d_buf).wait()
+                    _record_gpu_execution("pairwise_distances", policy.resolved_backend, policy.gpu_device_label)
+                    return dist
+            except Exception as exc:
+                runtime_error = f"runtime_gpu_fallback:pairwise_distances:{type(exc).__name__}: {exc}"
+        else:
+            cpu_reason = "non_finite_input"
 
+    _record_cpu_execution(
+        "pairwise_distances",
+        reason=cpu_reason,
+        below_threshold=(cpu_reason == "below_gpu_threshold"),
+        runtime_error=runtime_error,
+    )
     return np.linalg.norm(x_arr[:, None, :] - y_arr[None, :, :], axis=2)
 
 
@@ -1921,86 +2637,102 @@ def gpu_svd_or_pca(
     if m == 0 or n == 0:
         return np.empty((m, 0), dtype=np.float64), np.empty(0, dtype=np.float64), np.empty((0, n), dtype=np.float64)
 
-    use_gpu, policy = _should_use_gpu(
+    use_gpu, policy, cpu_reason = _should_use_gpu(
         m * n,
         GPU_SVD_MIN_ELEMENTS,
         backend=backend,
         gpu_device=gpu_device,
         force_gpu=force_gpu,
     )
-    if use_gpu and policy.selected_gpu is not None and np.all(np.isfinite(a_arr)):
-        try:
-            dev = policy.selected_gpu
-            if policy.resolved_backend == "cupy":
-                import cupy as cp  # type: ignore[import-not-found]
+    runtime_error: str | None = None
+    if use_gpu and policy is not None and policy.selected_gpu is not None:
+        if np.all(np.isfinite(a_arr)):
+            try:
+                dev = policy.selected_gpu
+                if policy.resolved_backend == "cupy":
+                    import cupy as cp  # type: ignore[import-not-found]
 
-                with cp.cuda.Device(dev.device_index):
-                    u_g, s_g, vt_g = cp.linalg.svd(cp.asarray(a_arr), full_matrices=False)
-                    return cp.asnumpy(u_g[:, :k]), cp.asnumpy(s_g[:k]), cp.asnumpy(vt_g[:k, :])
-            if policy.resolved_backend == "torch":
-                import torch  # type: ignore[import-not-found]
+                    with cp.cuda.Device(dev.device_index):
+                        u_g, s_g, vt_g = cp.linalg.svd(cp.asarray(a_arr), full_matrices=False)
+                        res = cp.asnumpy(u_g[:, :k]), cp.asnumpy(s_g[:k]), cp.asnumpy(vt_g[:k, :])
+                    _record_gpu_execution("svd_or_pca", policy.resolved_backend, policy.gpu_device_label)
+                    return res
+                if policy.resolved_backend == "torch":
+                    import torch  # type: ignore[import-not-found]
 
-                device_str = f"cuda:{dev.device_index}"
-                u_t, s_t, vt_t = torch.linalg.svd(
-                    torch.as_tensor(a_arr, dtype=torch.float64, device=device_str), full_matrices=False
-                )
-                return u_t[:, :k].cpu().numpy(), s_t[:k].cpu().numpy(), vt_t[:k, :].cpu().numpy()
-            if policy.resolved_backend == "opencl" and dev.platform_index is not None:
-                rt = _get_opencl_runtime(dev.platform_index, dev.device_index)
-                cl = rt.cl
-                if m <= n:
-                    gram = np.empty((m, m), dtype=np.float64)
-                    with rt.lock:
-                        mf = cl.mem_flags
-                        a_buf = cl.Buffer(rt.context, mf.READ_ONLY | mf.COPY_HOST_PTR, hostbuf=a_arr)
-                        g_buf = cl.Buffer(rt.context, mf.WRITE_ONLY, gram.nbytes)
-                        rt.kernels["gram_aat_fp64"](rt.queue, (m * m,), None, a_buf, g_buf, np.int32(m), np.int32(n))
-                        cl.enqueue_copy(rt.queue, gram, g_buf).wait()
-                    eigvals, eigvecs = np.linalg.eigh(gram)
-                    order = np.argsort(eigvals)[::-1]
-                    eigvals = np.maximum(eigvals[order], 0.0)
-                    s_full = np.sqrt(eigvals)
-                    u_full = eigvecs[:, order]
-                    # Deterministic sign convention
-                    for col in range(k):
-                        pivot = int(np.argmax(np.abs(u_full[:, col])))
-                        if u_full[pivot, col] < 0.0:
-                            u_full[:, col] = -u_full[:, col]
-                    u_k = u_full[:, :k]
-                    s_k = s_full[:k]
-                    vt_k = np.zeros((k, n), dtype=np.float64)
-                    pos = s_k > 1e-15 * max(1.0, float(s_k[0]) if s_k.size else 1.0)
-                    if np.any(pos):
-                        vt_k[pos] = (u_k[:, pos].T @ a_arr) / s_k[pos, None]
-                    return u_k, s_k, vt_k
-                else:
-                    gram = np.empty((n, n), dtype=np.float64)
-                    with rt.lock:
-                        mf = cl.mem_flags
-                        a_buf = cl.Buffer(rt.context, mf.READ_ONLY | mf.COPY_HOST_PTR, hostbuf=a_arr)
-                        g_buf = cl.Buffer(rt.context, mf.WRITE_ONLY, gram.nbytes)
-                        rt.kernels["gram_ata_fp64"](rt.queue, (n * n,), None, a_buf, g_buf, np.int32(m), np.int32(n))
-                        cl.enqueue_copy(rt.queue, gram, g_buf).wait()
-                    eigvals, eigvecs = np.linalg.eigh(gram)
-                    order = np.argsort(eigvals)[::-1]
-                    eigvals = np.maximum(eigvals[order], 0.0)
-                    s_full = np.sqrt(eigvals)
-                    v_full = eigvecs[:, order]
-                    s_k = s_full[:k]
-                    v_k = v_full[:, :k]
-                    u_k = np.zeros((m, k), dtype=np.float64)
-                    pos = s_k > 1e-15 * max(1.0, float(s_k[0]) if s_k.size else 1.0)
-                    if np.any(pos):
-                        u_k[:, pos] = (a_arr @ v_k[:, pos]) / s_k[None, pos]
-                    for col in range(k):
-                        pivot = int(np.argmax(np.abs(u_k[:, col])))
-                        if u_k[pivot, col] < 0.0:
-                            u_k[:, col] = -u_k[:, col]
-                            v_k[:, col] = -v_k[:, col]
-                    return u_k, s_k, v_k.T
-        except Exception:
-            pass
+                    device_str = f"cuda:{dev.device_index}"
+                    u_t, s_t, vt_t = torch.linalg.svd(
+                        torch.as_tensor(a_arr, dtype=torch.float64, device=device_str), full_matrices=False
+                    )
+                    res = u_t[:, :k].cpu().numpy(), s_t[:k].cpu().numpy(), vt_t[:k, :].cpu().numpy()
+                    _record_gpu_execution("svd_or_pca", policy.resolved_backend, policy.gpu_device_label)
+                    return res
+                if policy.resolved_backend == "opencl" and dev.platform_index is not None:
+                    rt = _get_opencl_runtime(dev.platform_index, dev.device_index)
+                    cl = rt.cl
+                    if m <= n:
+                        gram = np.empty((m, m), dtype=np.float64)
+                        with rt.lock:
+                            mf = cl.mem_flags
+                            a_buf = cl.Buffer(rt.context, mf.READ_ONLY | mf.COPY_HOST_PTR, hostbuf=a_arr)
+                            g_buf = cl.Buffer(rt.context, mf.WRITE_ONLY, gram.nbytes)
+                            rt.kernels["gram_aat_fp64"](rt.queue, (m * m,), None, a_buf, g_buf, np.int32(m), np.int32(n))
+                            cl.enqueue_copy(rt.queue, gram, g_buf).wait()
+                        eigvals, eigvecs = np.linalg.eigh(gram)
+                        order = np.argsort(eigvals)[::-1]
+                        eigvals = np.maximum(eigvals[order], 0.0)
+                        s_full = np.sqrt(eigvals)
+                        u_full = eigvecs[:, order]
+                        # Deterministic sign convention
+                        for col in range(k):
+                            pivot = int(np.argmax(np.abs(u_full[:, col])))
+                            if u_full[pivot, col] < 0.0:
+                                u_full[:, col] = -u_full[:, col]
+                        u_k = u_full[:, :k]
+                        s_k = s_full[:k]
+                        vt_k = np.zeros((k, n), dtype=np.float64)
+                        pos = s_k > 1e-15 * max(1.0, float(s_k[0]) if s_k.size else 1.0)
+                        if np.any(pos):
+                            vt_k[pos] = (u_k[:, pos].T @ a_arr) / s_k[pos, None]
+                        _record_gpu_execution("svd_or_pca", policy.resolved_backend, policy.gpu_device_label)
+                        return u_k, s_k, vt_k
+                    else:
+                        gram = np.empty((n, n), dtype=np.float64)
+                        with rt.lock:
+                            mf = cl.mem_flags
+                            a_buf = cl.Buffer(rt.context, mf.READ_ONLY | mf.COPY_HOST_PTR, hostbuf=a_arr)
+                            g_buf = cl.Buffer(rt.context, mf.WRITE_ONLY, gram.nbytes)
+                            rt.kernels["gram_ata_fp64"](rt.queue, (n * n,), None, a_buf, g_buf, np.int32(m), np.int32(n))
+                            cl.enqueue_copy(rt.queue, gram, g_buf).wait()
+                        eigvals, eigvecs = np.linalg.eigh(gram)
+                        order = np.argsort(eigvals)[::-1]
+                        eigvals = np.maximum(eigvals[order], 0.0)
+                        s_full = np.sqrt(eigvals)
+                        v_full = eigvecs[:, order]
+                        s_k = s_full[:k]
+                        v_k = v_full[:, :k]
+                        u_k = np.zeros((m, k), dtype=np.float64)
+                        pos = s_k > 1e-15 * max(1.0, float(s_k[0]) if s_k.size else 1.0)
+                        if np.any(pos):
+                            u_k[:, pos] = (a_arr @ v_k[:, pos]) / s_k[None, pos]
+                        for col in range(k):
+                            pivot = int(np.argmax(np.abs(u_k[:, col])))
+                            if u_k[pivot, col] < 0.0:
+                                u_k[:, col] = -u_k[:, col]
+                                v_k[:, col] = -v_k[:, col]
+                        _record_gpu_execution("svd_or_pca", policy.resolved_backend, policy.gpu_device_label)
+                        return u_k, s_k, v_k.T
+            except Exception as exc:
+                runtime_error = f"runtime_gpu_fallback:svd_or_pca:{type(exc).__name__}: {exc}"
+        else:
+            cpu_reason = "non_finite_input"
 
+    _record_cpu_execution(
+        "svd_or_pca",
+        reason=cpu_reason,
+        below_threshold=(cpu_reason == "below_gpu_threshold"),
+        runtime_error=runtime_error,
+    )
     u, s, vt = np.linalg.svd(a_arr, full_matrices=False)
     return u[:, :k], s[:k], vt[:k, :]
 
@@ -2131,79 +2863,107 @@ def gpu_screen_model_grid(
     target = np.ascontiguousarray(np.log(np.maximum(obs_arr, 1e-30)) if log_residual else obs_arr, dtype=np.float64)
     model_code = _MODEL_CODE_MAP.get(model_name)
 
-    use_gpu, policy = _should_use_gpu(
+    use_gpu, policy, cpu_reason = _should_use_gpu(
         n_cand * n_q,
         GPU_GRID_MIN_ELEMENTS,
         backend=backend,
         gpu_device=gpu_device,
         force_gpu=force_gpu,
     )
-    if (
-        use_gpu
-        and model_code is not None
-        and policy.selected_gpu is not None
-        and np.all(np.isfinite(q_arr))
-        and np.all(np.isfinite(target))
-        and np.all(np.isfinite(params_arr))
-    ):
-        try:
-            dev = policy.selected_gpu
-            if policy.resolved_backend == "opencl" and dev.platform_index is not None:
-                rt = _get_opencl_runtime(dev.platform_index, dev.device_index)
-                cl = rt.cl
-                costs = np.empty(n_cand, dtype=np.float64)
-                with rt.lock:
-                    mf = cl.mem_flags
-                    q_buf = cl.Buffer(rt.context, mf.READ_ONLY | mf.COPY_HOST_PTR, hostbuf=q_arr)
-                    t_buf = cl.Buffer(rt.context, mf.READ_ONLY | mf.COPY_HOST_PTR, hostbuf=target)
-                    s_buf = cl.Buffer(rt.context, mf.READ_ONLY | mf.COPY_HOST_PTR, hostbuf=inv_sigma)
-                    p_buf = cl.Buffer(rt.context, mf.READ_ONLY | mf.COPY_HOST_PTR, hostbuf=params_arr)
-                    c_buf = cl.Buffer(rt.context, mf.WRITE_ONLY, costs.nbytes)
-                    rt.kernels["screen_model_grid_fp64"](
-                        rt.queue,
-                        (n_cand,),
-                        None,
-                        q_buf,
-                        t_buf,
-                        s_buf,
-                        p_buf,
-                        c_buf,
-                        np.int32(n_cand),
-                        np.int32(n_q),
-                        np.int32(n_params),
-                        np.int32(model_code),
-                        np.int32(1 if log_residual else 0),
-                    )
-                    cl.enqueue_copy(rt.queue, costs, c_buf).wait()
-                return np.where(np.isfinite(costs), costs, np.inf)
-            if policy.resolved_backend in {"cupy", "torch"}:
-                if policy.resolved_backend == "cupy":
-                    import cupy as cp  # type: ignore[import-not-found]
+    runtime_error: str | None = None
+    if use_gpu and policy is not None and policy.selected_gpu is not None:
+        if model_code is None:
+            cpu_reason = "unsupported_gpu_model"
+        elif not (np.all(np.isfinite(q_arr)) and np.all(np.isfinite(target)) and np.all(np.isfinite(params_arr))):
+            cpu_reason = "non_finite_input"
+        else:
+            try:
+                dev = policy.selected_gpu
+                if policy.resolved_backend == "opencl" and dev.platform_index is not None:
+                    rt = _get_opencl_runtime(dev.platform_index, dev.device_index)
+                    cl = rt.cl
+                    costs = np.empty(n_cand, dtype=np.float64)
+                    with rt.lock:
+                        mf = cl.mem_flags
+                        q_buf = cl.Buffer(rt.context, mf.READ_ONLY | mf.COPY_HOST_PTR, hostbuf=q_arr)
+                        t_buf = cl.Buffer(rt.context, mf.READ_ONLY | mf.COPY_HOST_PTR, hostbuf=target)
+                        s_buf = cl.Buffer(rt.context, mf.READ_ONLY | mf.COPY_HOST_PTR, hostbuf=inv_sigma)
+                        p_buf = cl.Buffer(rt.context, mf.READ_ONLY | mf.COPY_HOST_PTR, hostbuf=params_arr)
+                        c_buf = cl.Buffer(rt.context, mf.WRITE_ONLY, costs.nbytes)
+                        wg = rt.reduce_wg_size
+                        if wg >= 2 and n_cand <= 1024 and n_q >= 256:
+                            rt.kernels["screen_model_grid_reduce_fp64"](
+                                rt.queue,
+                                (n_cand * wg,),
+                                (wg,),
+                                q_buf,
+                                t_buf,
+                                s_buf,
+                                p_buf,
+                                c_buf,
+                                np.int32(n_cand),
+                                np.int32(n_q),
+                                np.int32(n_params),
+                                np.int32(model_code),
+                                np.int32(1 if log_residual else 0),
+                                cl.LocalMemory(wg * 8),
+                            )
+                        else:
+                            rt.kernels["screen_model_grid_fp64"](
+                                rt.queue,
+                                (n_cand,),
+                                None,
+                                q_buf,
+                                t_buf,
+                                s_buf,
+                                p_buf,
+                                c_buf,
+                                np.int32(n_cand),
+                                np.int32(n_q),
+                                np.int32(n_params),
+                                np.int32(model_code),
+                                np.int32(1 if log_residual else 0),
+                            )
+                        cl.enqueue_copy(rt.queue, costs, c_buf).wait()
+                    _record_gpu_execution("screen_model_grid", policy.resolved_backend, policy.gpu_device_label)
+                    return np.where(np.isfinite(costs), costs, np.inf)
+                if policy.resolved_backend in {"cupy", "torch"}:
+                    if policy.resolved_backend == "cupy":
+                        import cupy as cp  # type: ignore[import-not-found]
 
-                    with cp.cuda.Device(dev.device_index):
-                        xp = cp
-                        qg = xp.asarray(q_arr)
-                        tg = xp.asarray(target)
-                        isg = xp.asarray(inv_sigma)
-                        pg = xp.asarray(params_arr)
-                        costs_g = _eval_model_grid_xp(xp, model_name, qg, tg, isg, pg, log_residual)
-                        if costs_g is not None:
-                            return np.where(np.isfinite(cp.asnumpy(costs_g)), cp.asnumpy(costs_g), np.inf)
-                else:
-                    import torch  # type: ignore[import-not-found]
+                        with cp.cuda.Device(dev.device_index):
+                            xp = cp
+                            qg = xp.asarray(q_arr)
+                            tg = xp.asarray(target)
+                            isg = xp.asarray(inv_sigma)
+                            pg = xp.asarray(params_arr)
+                            costs_g = _eval_model_grid_xp(xp, model_name, qg, tg, isg, pg, log_residual)
+                            if costs_g is not None:
+                                out_c = cp.asnumpy(costs_g)
+                                _record_gpu_execution("screen_model_grid", policy.resolved_backend, policy.gpu_device_label)
+                                return np.where(np.isfinite(out_c), out_c, np.inf)
+                    else:
+                        import torch  # type: ignore[import-not-found]
 
-                    device_str = f"cuda:{dev.device_index}"
-                    qt = torch.as_tensor(q_arr, dtype=torch.float64, device=device_str)
-                    tt = torch.as_tensor(target, dtype=torch.float64, device=device_str)
-                    ist = torch.as_tensor(inv_sigma, dtype=torch.float64, device=device_str)
-                    pt = torch.as_tensor(params_arr, dtype=torch.float64, device=device_str)
-                    costs_t = _eval_model_grid_torch(torch, model_name, qt, tt, ist, pt, log_residual)
-                    if costs_t is not None:
-                        out_c = costs_t.cpu().numpy()
-                        return np.where(np.isfinite(out_c), out_c, np.inf)
-        except Exception:
-            pass
+                        device_str = f"cuda:{dev.device_index}"
+                        qt = torch.as_tensor(q_arr, dtype=torch.float64, device=device_str)
+                        tt = torch.as_tensor(target, dtype=torch.float64, device=device_str)
+                        ist = torch.as_tensor(inv_sigma, dtype=torch.float64, device=device_str)
+                        pt = torch.as_tensor(params_arr, dtype=torch.float64, device=device_str)
+                        costs_t = _eval_model_grid_torch(torch, model_name, qt, tt, ist, pt, log_residual)
+                        if costs_t is not None:
+                            out_c = costs_t.cpu().numpy()
+                            _record_gpu_execution("screen_model_grid", policy.resolved_backend, policy.gpu_device_label)
+                            return np.where(np.isfinite(out_c), out_c, np.inf)
+            except Exception as exc:
+                runtime_error = f"runtime_gpu_fallback:screen_model_grid:{type(exc).__name__}: {exc}"
 
+    _record_cpu_execution(
+        "screen_model_grid",
+        reason=cpu_reason,
+        below_threshold=(cpu_reason == "below_gpu_threshold"),
+        runtime_error=runtime_error,
+    )
     return _eval_model_grid_cpu(model_name, q_arr, target, inv_sigma, params_arr, log_residual)
 
 
@@ -2382,10 +3142,15 @@ def run_compute_benchmark(
         t0 = time.perf_counter()
         cpu_out = cpu_fn()
         cpu_ms = (time.perf_counter() - t0) * 1000.0
+        actual_backend = "cpu"
+        gpu_ops = 0
         if gpu_active:
-            t1 = time.perf_counter()
-            gpu_out = gpu_fn()
-            gpu_ms = (time.perf_counter() - t1) * 1000.0
+            with track_compute_execution() as bench_stats:
+                t1 = time.perf_counter()
+                gpu_out = gpu_fn()
+                gpu_ms = (time.perf_counter() - t1) * 1000.0
+            gpu_ops = bench_stats.gpu_ops_executed
+            actual_backend = (bench_stats.actual_gpu_backend or policy.resolved_backend) if gpu_ops > 0 else "cpu"
             if isinstance(cpu_out, tuple):
                 diffs = [float(np.nanmax(np.abs(np.asarray(a) - np.asarray(b)))) for a, b in zip(cpu_out, gpu_out)]
                 max_diff = max(diffs) if diffs else 0.0
@@ -2403,7 +3168,8 @@ def run_compute_benchmark(
             "gpu_ms": None if gpu_ms is None else round(gpu_ms, 3),
             "speedup": None if speedup is None else round(speedup, 2),
             "max_abs_diff": max_diff,
-            "gpu_backend": policy.resolved_backend if gpu_active else "cpu",
+            "gpu_backend": actual_backend,
+            "gpu_ops_executed": gpu_ops,
         }
 
     # 1. P(r) sinc kernel
@@ -2491,6 +3257,7 @@ def run_compute_benchmark(
 
 __all__ = [
     "ComputeCapabilities",
+    "ComputeExecutionStats",
     "ComputePolicy",
     "ENV_COMPUTE_BACKEND",
     "ENV_GPU_DEVICE",
@@ -2498,6 +3265,8 @@ __all__ = [
     "GPU_BOOTSTRAP_MIN_ELEMENTS",
     "GPU_COSINE_MIN_ELEMENTS",
     "GPU_GRID_MIN_ELEMENTS",
+    "GPU_MATVEC_MIN_ELEMENTS",
+    "GPU_NORMAL_EQ_MIN_OPS",
     "GPU_PAIRWISE_MIN_OPS",
     "GPU_SINC_MIN_ELEMENTS",
     "GPU_SVD_MIN_ELEMENTS",
@@ -2505,6 +3274,7 @@ __all__ = [
     "VALID_COMPUTE_BACKENDS",
     "classify_gpu_device",
     "clear_compute_cache",
+    "current_compute_tracker",
     "detect_compute_capabilities",
     "format_hardware_banner",
     "gpu_bootstrap_linear_batch",
@@ -2523,6 +3293,10 @@ __all__ = [
     "pin_single_thread_blas",
     "rank_gpu_devices",
     "resolve_compute_policy",
+    "resolve_gpu_vram_budget_bytes",
+    "resolve_gpu_worker_limit",
+    "resolve_process_pool_workers",
     "resolve_workers",
     "run_compute_benchmark",
+    "track_compute_execution",
 ]

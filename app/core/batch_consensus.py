@@ -11,7 +11,7 @@ from typing import Any, Mapping
 from app.core.auto_batch_schema import AutoBatchConfig
 from app.core.batch_cache import curve_content_fingerprint
 from app.core.auto_regions import detect_auto_regions
-from app.core.compute import _worker_process_initializer, resolve_workers
+from app.core.compute import _worker_process_initializer, resolve_process_pool_workers, resolve_workers
 from app.core.data_model import AnalysisResult, CurveData
 
 
@@ -209,11 +209,18 @@ def resolve_consensus_regions(
         consensus_type: [] for consensus_type in _AUTO_REGION_TYPE_TO_CONSENSUS_TYPE.values()
     }
     curve_ids = {str(curve.curve_id) for curve in curves}
-    effective_workers = resolve_workers(getattr(config, "workers", "auto"), n_tasks=max(1, len(curves)))
+    raw_workers = getattr(config, "workers", "auto")
+    effective_workers = resolve_workers(raw_workers, n_tasks=max(1, len(curves)))
+    is_auto_workers = isinstance(raw_workers, str) and raw_workers.strip().lower() == "auto"
+    pool_workers = resolve_process_pool_workers(
+        effective_workers,
+        is_auto=is_auto_workers,
+        n_tasks=max(1, len(curves)),
+    )
     total_points = sum(int(len(curve.q)) for curve in curves)
     can_parallel_process = (
         detect_auto_regions is _DEFAULT_DETECT_AUTO_REGIONS
-        and effective_workers > 1
+        and pool_workers > 1
         and len(curves) >= 4
         and total_points >= 256
     )
@@ -229,7 +236,7 @@ def resolve_consensus_regions(
         else:
             try:
                 with ProcessPoolExecutor(
-                    max_workers=effective_workers,
+                    max_workers=pool_workers,
                     initializer=_worker_process_initializer,
                     initargs=("cpu", getattr(config, "gpu_device", "auto")),
                 ) as own_executor:

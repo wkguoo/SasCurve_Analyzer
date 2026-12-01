@@ -2,11 +2,16 @@ from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
-from typing import Callable
+from typing import Any, Callable
 
 import numpy as np
 
-from app.core.compute import resolve_workers
+from app.core.compute import (
+    ComputeExecutionStats,
+    resolve_compute_policy,
+    resolve_workers,
+    track_compute_execution,
+)
 from app.core.correlation import compute_correlation_function
 from app.core.data_model import AnalysisResult, CurveData
 from app.core.deep_scan import run_deep_scan
@@ -47,6 +52,7 @@ class DeepAnalysisOptions:
     max_candidates: int = 8
     workers: int | str = "auto"
     compute_backend: str = "auto"
+    gpu_device: str = "auto"
 
 
 def default_dmax(curve: CurveData, q_range: tuple[float, float]) -> float:
@@ -55,7 +61,17 @@ def default_dmax(curve: CurveData, q_range: tuple[float, float]) -> float:
     return float(max(2.0 * np.pi / q_min, 4.0 * np.pi / q_max))
 
 
-def run_deep_analysis(curve: CurveData, options: DeepAnalysisOptions | dict | None = None) -> list[AnalysisResult]:
+def _run_tracked_task(task: Callable[[], AnalysisResult]) -> tuple[AnalysisResult, dict[str, Any]]:
+    with track_compute_execution() as stats:
+        result = task()
+    return result, stats.to_dict()
+
+
+def run_deep_analysis_with_runtime(
+    curve: CurveData,
+    options: DeepAnalysisOptions | dict | None = None,
+) -> tuple[list[AnalysisResult], dict[str, Any]]:
+    """Run deep analysis tasks and return ``(results, honest_compute_runtime)``."""
     if options is None:
         opts = DeepAnalysisOptions()
     elif isinstance(options, dict):
@@ -113,6 +129,7 @@ def run_deep_analysis(curve: CurveData, options: DeepAnalysisOptions | dict | No
                 dmax=dm,
                 regularization=opts.regularization,
                 compute_backend=opts.compute_backend,
+                gpu_device=opts.gpu_device,
             )
         )
     if opts.run_lamellar and (opts.sample_type == "lamellar" or opts.shape_model == "lamellar_peak_stack"):
@@ -123,7 +140,7 @@ def run_deep_analysis(curve: CurveData, options: DeepAnalysisOptions | dict | No
             lambda qr=q_range, rm=rmax: compute_correlation_function(
                 curve,
                 qr,
-                {"r_max": rm, "compute_backend": opts.compute_backend},
+                {"r_max": rm, "compute_backend": opts.compute_backend, "gpu_device": opts.gpu_device},
             )
         )
     if opts.shape_model != "none":
@@ -131,10 +148,43 @@ def run_deep_analysis(curve: CurveData, options: DeepAnalysisOptions | dict | No
             lambda qr=q_range: fit_shape_model(curve, qr, opts.shape_model, fit_background=opts.fit_background)
         )
 
+    policy = resolve_compute_policy(
+        backend=opts.compute_backend,
+        gpu_device=opts.gpu_device,
+        workers=opts.workers,
+        n_tasks=max(1, len(tasks)),
+    )
     eff_workers = resolve_workers(opts.workers, n_tasks=len(tasks))
+    run_stats = ComputeExecutionStats()
     if eff_workers <= 1 or len(tasks) <= 1:
-        return [task() for task in tasks]
+        execution_mode = "sequential"
+        workers_used = 1
+        results: list[AnalysisResult] = []
+        for task in tasks:
+            res, task_stats = _run_tracked_task(task)
+            run_stats.merge(task_stats)
+            results.append(res)
+    else:
+        execution_mode = "thread_pool"
+        workers_used = eff_workers
+        with ThreadPoolExecutor(max_workers=eff_workers) as executor:
+            futures = [executor.submit(_run_tracked_task, task) for task in tasks]
+            results = []
+            for future in futures:
+                res, task_stats = future.result()
+                run_stats.merge(task_stats)
+                results.append(res)
 
-    with ThreadPoolExecutor(max_workers=eff_workers) as executor:
-        futures = [executor.submit(task) for task in tasks]
-        return [future.result() for future in futures]
+    runtime_summary = run_stats.resolve_runtime_summary(
+        policy,
+        execution_mode=execution_mode,
+        workers_used=workers_used,
+    )
+    for res in results:
+        res.parameters["compute_runtime"] = dict(runtime_summary)
+    return results, runtime_summary
+
+
+def run_deep_analysis(curve: CurveData, options: DeepAnalysisOptions | dict | None = None) -> list[AnalysisResult]:
+    results, _runtime = run_deep_analysis_with_runtime(curve, options)
+    return results

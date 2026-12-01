@@ -71,6 +71,7 @@ def compute_correlation_function(
                     weighted=weighted,
                     denom=denom,
                     backend=options.get("compute_backend"),
+                    gpu_device=options.get("gpu_device"),
                     force_gpu=bool(options.get("force_gpu", False)),
                 )
                 finite_gamma = np.isfinite(gamma_values)

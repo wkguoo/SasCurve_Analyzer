@@ -113,6 +113,7 @@ def fit_teubner_strey_1d(
     fit_background: bool = True,
     background_subtracted: bool = False,
     compute_backend: str | None = None,
+    gpu_device: str | None = None,
     force_gpu: bool = False,
 ) -> AnalysisResult:
     """Fit the Teubner-Strey two-phase correlation model to extract ``(d_TS, xi_TS, f_a)``.
@@ -251,6 +252,7 @@ def fit_teubner_strey_1d(
             cand_mat,
             log_residual=True,
             backend=compute_backend,
+            gpu_device=gpu_device,
             force_gpu=force_gpu,
         )
         top_indices = np.argsort(grid_costs)[:2]

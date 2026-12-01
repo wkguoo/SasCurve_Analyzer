@@ -582,6 +582,7 @@ def screen_model_initial_grid(
     *,
     log_residual: bool = False,
     compute_backend: str | None = None,
+    gpu_device: str | None = None,
     force_gpu: bool = False,
 ) -> list[dict[str, Any]]:
     """Screen a batch of candidate initial vectors on GPU/CPU before SciPy refinement.
@@ -607,6 +608,7 @@ def screen_model_initial_grid(
         sigma=sigma,
         log_residual=log_residual,
         backend=compute_backend,
+        gpu_device=gpu_device,
         force_gpu=force_gpu,
     )
     order = np.argsort(costs, kind="stable")
@@ -636,6 +638,7 @@ def fit_shape_model_complete(
     warm_start: Mapping[str, Any] | None = None,
     batch_median_parameters: Mapping[str, Any] | None = None,
     compute_backend: str | None = None,
+    gpu_device: str | None = None,
     screen_seed_grid: bool = False,
     seed_grid_size: int = 128,
 ) -> AnalysisResult:
@@ -706,6 +709,7 @@ def fit_shape_model_complete(
             sigma=sigma,
             log_residual=False,
             backend=compute_backend,
+            gpu_device=gpu_device,
         )
         best_idx = int(np.argmin(costs))
         if np.isfinite(float(costs[best_idx])):

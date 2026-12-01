@@ -505,6 +505,7 @@ def bootstrap_fit(
         w_spec = linear_spec.get("weights")
         transform = linear_spec.get("parameter_transform")
         compute_backend = _config_option(config, "compute_backend", linear_spec.get("compute_backend"))
+        gpu_device = _config_option(config, "gpu_device", linear_spec.get("gpu_device"))
         force_gpu = bool(linear_spec.get("force_gpu", False))
         idx_rows = np.vstack(
             [generator.choice(base_indices, size=base_indices.size, replace=True) for _ in range(count)]
@@ -515,6 +516,7 @@ def bootstrap_fit(
             idx_rows,
             weights=w_spec,
             backend=compute_backend,
+            gpu_device=gpu_device,
             force_gpu=force_gpu,
         )
         for attempt_index in range(count):
@@ -591,6 +593,7 @@ def bootstrap_linear_fit(
     parameter_transform: Callable[[float, float, float], Mapping[str, float]] | None = None,
     config: Any | None = None,
     compute_backend: str | None = None,
+    gpu_device: str | None = None,
     force_gpu: bool = False,
 ) -> UncertaintySummary:
     """GPU-batched reproducible bootstrap for linear SAXS regressions.
@@ -638,6 +641,7 @@ def bootstrap_linear_fit(
         "weights": None if weights is None else np.asarray(weights, dtype=float).reshape(-1),
         "parameter_transform": parameter_transform,
         "compute_backend": compute_backend,
+        "gpu_device": gpu_device,
         "force_gpu": force_gpu,
     }
     return bootstrap_fit(
