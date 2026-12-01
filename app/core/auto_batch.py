@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from concurrent.futures import FIRST_COMPLETED, Future, ProcessPoolExecutor, ThreadPoolExecutor, wait
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Mapping, Sequence
@@ -22,6 +23,7 @@ from app.core.auto_batch_schema import (
 from app.core.batch_cache import curve_content_fingerprint, job_cache_key, load_job_envelopes, save_job_envelopes, save_run_checkpoint
 from app.core.batch_consensus import DetectionResults, resolve_consensus_regions
 from app.core.batch_inputs import collect_batch_inputs
+from app.core.compute import _worker_process_initializer, resolve_compute_policy
 from app.core.io import TableReadCache
 from app.core.auto_regions import detect_auto_regions
 from app.core.data_model import CurveData, utc_now_iso
@@ -34,6 +36,50 @@ AnalysisRunner = Callable[
     [CurveData, str, tuple[float, float] | None, AutoBatchConfig],
     list[AnalysisEnvelope],
 ]
+
+_DEFAULT_ANALYSIS_RUNNER: AnalysisRunner = run_registered_analysis
+_DEFAULT_RESOLVE_CONSENSUS_REGIONS = resolve_consensus_regions
+
+
+def _execute_curve_jobs_process_worker(
+    curve: CurveData,
+    method_specs: list[tuple[int, str, tuple[float, float] | None]],
+    config: AutoBatchConfig,
+) -> list[tuple[int, str, list[AnalysisEnvelope] | None, str | None]]:
+    """Top-level picklable worker executing all uncached jobs for one curve."""
+    results: list[tuple[int, str, list[AnalysisEnvelope] | None, str | None]] = []
+    for job_index, method_id, q_range in method_specs:
+        try:
+            envelopes = _validate_runner_output(
+                run_registered_analysis(curve, method_id, q_range, config),
+                curve,
+                method_id,
+            )
+            results.append((job_index, method_id, envelopes, None))
+        except Exception as exc:
+            results.append((job_index, method_id, None, _exception_text(exc)))
+    return results
+
+
+def _execute_curve_jobs_thread_worker(
+    runner: AnalysisRunner,
+    curve: CurveData,
+    method_specs: list[tuple[int, str, tuple[float, float] | None]],
+    config: AutoBatchConfig,
+) -> list[tuple[int, str, list[AnalysisEnvelope] | None, str | None]]:
+    """Thread worker for non-picklable custom ``analysis_runner`` callbacks."""
+    results: list[tuple[int, str, list[AnalysisEnvelope] | None, str | None]] = []
+    for job_index, method_id, q_range in method_specs:
+        try:
+            envelopes = _validate_runner_output(
+                runner(curve, method_id, q_range, config),
+                curve,
+                method_id,
+            )
+            results.append((job_index, method_id, envelopes, None))
+        except Exception as exc:
+            results.append((job_index, method_id, None, _exception_text(exc)))
+    return results
 
 
 _METHOD_REGION_TYPES = {
@@ -1112,104 +1158,378 @@ def run_auto_batch(
             save_run_checkpoint(cache_root, run)
         return run
 
-    # Keep temporary detections only for this call, keyed by object, content and
-    # q bounds. A callback changing a curve cannot reuse its previous scan.
-    # Missing/failed scans are reused too, preserving the existing audit gates.
-    detections: DetectionResults = {}
+    # Resolve compute policy once before consensus + curve execution so a single
+    # warm ProcessPoolExecutor can serve both stages without double-spawning.
+    policy = resolve_compute_policy(
+        backend=config.compute_backend,
+        gpu_device=config.gpu_device,
+        workers=config.workers,
+        n_tasks=max(1, len(run.curves)),
+    )
+    run.compute_backend = policy.resolved_backend
+    run.gpu_device = policy.gpu_device_label
+    run.workers_used = 1
+    run.config_snapshot["compute_runtime"] = {
+        "requested_backend": policy.requested_backend,
+        "resolved_backend": policy.resolved_backend,
+        "gpu_device": policy.gpu_device_label,
+        "workers_requested": config.workers,
+        "workers_used": 1,
+        "execution_mode": "sequential",
+        "fallback_reason": policy.fallback_reason,
+    }
+
+    can_parallelize = (
+        policy.workers > 1
+        and len(run.curves) >= 2
+        and len(methods) >= 1
+        and not (analysis_runner is not None and cancel_requested is not None)
+    )
+    is_default_runner = (analysis_runner is None) and (runner is _DEFAULT_ANALYSIS_RUNNER)
+    explicit_multi = isinstance(config.workers, int) and config.workers > 1
+    total_curve_points = sum(int(len(curve.q)) for curve in run.curves)
+    want_shared_process_pool = (
+        can_parallelize
+        and is_default_runner
+        and (
+            explicit_multi
+            or config.enable_shape_models
+            or total_curve_points >= 128
+            or len(run.curves) >= 4
+        )
+    )
+    worker_backend = "cpu" if config.compute_backend == "auto" else config.compute_backend
+    shared_pool: ProcessPoolExecutor | None = None
+    shared_pool_workers = min(policy.workers, len(run.curves)) if want_shared_process_pool else 1
+    if want_shared_process_pool:
+        try:
+            shared_pool = ProcessPoolExecutor(
+                max_workers=shared_pool_workers,
+                initializer=_worker_process_initializer,
+                initargs=(worker_backend, config.gpu_device),
+            )
+        except Exception as exc:
+            shared_pool = None
+            _append_warning_once(
+                run,
+                f"Process pool unavailable ({_exception_text(exc)}); fell back to thread pool.",
+            )
+
     try:
-        raw_consensus = resolve_consensus_regions(run.curves, config, detections=detections)
-        run.consensus_regions, consensus_problem = _consensus_q_ranges(raw_consensus, run)
-        had_failure = had_failure or consensus_problem
-    except Exception as exc:
-        had_failure = True
-        run.consensus_regions = {}
-        run.consensus_region_details = {}
-        _append_warning_once(
-            run,
-            f"Consensus region resolution failed: {_exception_text(exc)}. Continuing without consensus ranges.",
-        )
-
-    if _cancel_requested(run, cancel_requested):
-        _append_cancelled_jobs(run, jobs)
-        _finish_cancelled(run)
-        if cache_root is not None:
-            save_run_checkpoint(cache_root, run)
-        return run
-
-    total = len(jobs)
-    completed = 0
-
-    for job_index, (curve, method_id) in enumerate(jobs):
-        if _cancel_requested(run, cancel_requested):
-            _append_cancelled_jobs(run, jobs[job_index:])
-            _finish_cancelled(run)
-            if cache_root is not None:
-                save_run_checkpoint(cache_root, run)
-            return run
-
-        decision = _range_decision_for_method(run, curve, method_id, detections)
-        q_range = decision.q_range
-        run.range_audit.append(_range_audit_row(curve, decision))
-        cache_key = job_cache_key(curve, method_id, config, q_range) if cache_root is not None else None
-        envelopes: list[AnalysisEnvelope] | None = None
-        used_cache = False
-        if cache_root is not None and cache_key is not None:
-            cached = load_job_envelopes(cache_root, cache_key)
-            if cached is not None:
-                remapped = _remap_cached_envelopes(cached, curve, method_id)
-                try:
-                    envelopes = _apply_range_context(
-                        _validate_runner_output(remapped, curve, method_id),
-                        decision,
-                    )
-                    used_cache = True
-                    cache_hits += 1
-                except Exception:
-                    envelopes = None
-
-        if envelopes is None:
-            try:
-                envelopes = _validate_runner_output(
-                    runner(curve, method_id, q_range, config),
-                    curve,
-                    method_id,
+        # Keep temporary detections only for this call, keyed by object, content and
+        # q bounds. A callback changing a curve cannot reuse its previous scan.
+        # Missing/failed scans are reused too, preserving the existing audit gates.
+        detections: DetectionResults = {}
+        try:
+            if shared_pool is not None and resolve_consensus_regions is _DEFAULT_RESOLVE_CONSENSUS_REGIONS:
+                raw_consensus = resolve_consensus_regions(
+                    run.curves, config, detections=detections, executor=shared_pool
                 )
-            except Exception as exc:
-                had_failure = True
-                reason = _exception_text(exc)
-                envelopes = [_failure_envelope(curve, method_id, q_range, reason)]
-            envelopes = _apply_range_context(envelopes, decision)
-            cacheable = not any(item.status in _PARTIAL_FAILURE_STATUSES for item in envelopes)
-            if cache_root is not None and cache_key is not None and cacheable:
-                try:
-                    save_job_envelopes(cache_root, cache_key, envelopes)
-                except Exception as exc:
-                    _append_warning_once(
-                        run,
-                        f"Failed to write job cache for '{curve.name}'/{method_id}: {_exception_text(exc)}.",
-                    )
-
-        run.analyses.extend(envelopes)
-        if any(item.status in _PARTIAL_FAILURE_STATUSES for item in envelopes):
+            else:
+                raw_consensus = resolve_consensus_regions(run.curves, config, detections=detections)
+            run.consensus_regions, consensus_problem = _consensus_q_ranges(raw_consensus, run)
+            had_failure = had_failure or consensus_problem
+        except Exception as exc:
             had_failure = True
-        completed += 1
-        _emit_progress(
-            run,
-            progress_callback,
-            ProgressEvent(
-                completed,
-                total,
-                curve.name,
-                method_id,
-                message="cache_hit" if used_cache else "computed",
-            ),
-        )
+            run.consensus_regions = {}
+            run.consensus_region_details = {}
+            _append_warning_once(
+                run,
+                f"Consensus region resolution failed: {_exception_text(exc)}. Continuing without consensus ranges.",
+            )
+
         if _cancel_requested(run, cancel_requested):
-            _append_cancelled_jobs(run, jobs[job_index + 1 :])
+            _append_cancelled_jobs(run, jobs)
             _finish_cancelled(run)
             if cache_root is not None:
                 save_run_checkpoint(cache_root, run)
             return run
+
+        total = len(jobs)
+        completed = 0
+
+        if not can_parallelize:
+            for job_index, (curve, method_id) in enumerate(jobs):
+                if _cancel_requested(run, cancel_requested):
+                    _append_cancelled_jobs(run, jobs[job_index:])
+                    _finish_cancelled(run)
+                    if cache_root is not None:
+                        save_run_checkpoint(cache_root, run)
+                    return run
+
+                decision = _range_decision_for_method(run, curve, method_id, detections)
+                q_range = decision.q_range
+                run.range_audit.append(_range_audit_row(curve, decision))
+                cache_key = job_cache_key(curve, method_id, config, q_range) if cache_root is not None else None
+                envelopes: list[AnalysisEnvelope] | None = None
+                used_cache = False
+                if cache_root is not None and cache_key is not None:
+                    cached = load_job_envelopes(cache_root, cache_key)
+                    if cached is not None:
+                        remapped = _remap_cached_envelopes(cached, curve, method_id)
+                        try:
+                            envelopes = _apply_range_context(
+                                _validate_runner_output(remapped, curve, method_id),
+                                decision,
+                            )
+                            used_cache = True
+                            cache_hits += 1
+                        except Exception:
+                            envelopes = None
+
+                if envelopes is None:
+                    try:
+                        envelopes = _validate_runner_output(
+                            runner(curve, method_id, q_range, config),
+                            curve,
+                            method_id,
+                        )
+                    except Exception as exc:
+                        had_failure = True
+                        reason = _exception_text(exc)
+                        envelopes = [_failure_envelope(curve, method_id, q_range, reason)]
+                    envelopes = _apply_range_context(envelopes, decision)
+                    cacheable = not any(item.status in _PARTIAL_FAILURE_STATUSES for item in envelopes)
+                    if cache_root is not None and cache_key is not None and cacheable:
+                        try:
+                            save_job_envelopes(cache_root, cache_key, envelopes)
+                        except Exception as exc:
+                            _append_warning_once(
+                                run,
+                                f"Failed to write job cache for '{curve.name}'/{method_id}: {_exception_text(exc)}.",
+                            )
+
+                run.analyses.extend(envelopes)
+                if any(item.status in _PARTIAL_FAILURE_STATUSES for item in envelopes):
+                    had_failure = True
+                completed += 1
+                _emit_progress(
+                    run,
+                    progress_callback,
+                    ProgressEvent(
+                        completed,
+                        total,
+                        curve.name,
+                        method_id,
+                        message="cache_hit" if used_cache else "computed",
+                    ),
+                )
+                if _cancel_requested(run, cancel_requested):
+                    _append_cancelled_jobs(run, jobs[job_index + 1 :])
+                    _finish_cancelled(run)
+                    if cache_root is not None:
+                        save_run_checkpoint(cache_root, run)
+                    return run
+        else:
+            # Parallel curve-level execution with 100% deterministic output ordering.
+            # Decisions, cache lookups/writes, cancellation checks, and progress
+            # callbacks all execute strictly on the parent thread.
+            n_methods = len(methods)
+            job_decisions: list[MethodRangeDecision] = []
+            job_audit_rows: list[dict[str, Any]] = []
+            job_cache_keys: list[str | None] = []
+            job_envelopes: list[list[AnalysisEnvelope] | None] = [None] * total
+            uncached_by_curve: list[tuple[int, CurveData, list[tuple[int, str, tuple[float, float] | None]]]] = []
+
+            for curve_idx, curve in enumerate(run.curves):
+                curve_uncached: list[tuple[int, str, tuple[float, float] | None]] = []
+                for method_idx, method_id in enumerate(methods):
+                    job_index = curve_idx * n_methods + method_idx
+                    decision = _range_decision_for_method(run, curve, method_id, detections)
+                    job_decisions.append(decision)
+                    job_audit_rows.append(_range_audit_row(curve, decision))
+                    q_range = decision.q_range
+                    c_key = job_cache_key(curve, method_id, config, q_range) if cache_root is not None else None
+                    job_cache_keys.append(c_key)
+
+                    restored: list[AnalysisEnvelope] | None = None
+                    if cache_root is not None and c_key is not None:
+                        cached = load_job_envelopes(cache_root, c_key)
+                        if cached is not None:
+                            remapped = _remap_cached_envelopes(cached, curve, method_id)
+                            try:
+                                restored = _apply_range_context(
+                                    _validate_runner_output(remapped, curve, method_id),
+                                    decision,
+                                )
+                                cache_hits += 1
+                            except Exception:
+                                restored = None
+
+                    if restored is not None:
+                        job_envelopes[job_index] = restored
+                        if any(item.status in _PARTIAL_FAILURE_STATUSES for item in restored):
+                            had_failure = True
+                        completed += 1
+                        _emit_progress(
+                            run,
+                            progress_callback,
+                            ProgressEvent(completed, total, curve.name, method_id, message="cache_hit"),
+                        )
+                    else:
+                        curve_uncached.append((job_index, method_id, q_range))
+                if curve_uncached:
+                    uncached_by_curve.append((curve_idx, curve, curve_uncached))
+
+            if len(uncached_by_curve) <= 1:
+                for _ci, curve, specs in uncached_by_curve:
+                    for job_index, method_id, q_range in specs:
+                        if _cancel_requested(run, cancel_requested):
+                            break
+                        decision = job_decisions[job_index]
+                        try:
+                            envelopes = _validate_runner_output(
+                                runner(curve, method_id, q_range, config),
+                                curve,
+                                method_id,
+                            )
+                        except Exception as exc:
+                            had_failure = True
+                            envelopes = [_failure_envelope(curve, method_id, q_range, _exception_text(exc))]
+                        envelopes = _apply_range_context(envelopes, decision)
+                        job_envelopes[job_index] = envelopes
+                        cacheable = not any(item.status in _PARTIAL_FAILURE_STATUSES for item in envelopes)
+                        if any(item.status in _PARTIAL_FAILURE_STATUSES for item in envelopes):
+                            had_failure = True
+                        c_key = job_cache_keys[job_index]
+                        if cache_root is not None and c_key is not None and cacheable:
+                            try:
+                                save_job_envelopes(cache_root, c_key, envelopes)
+                            except Exception as exc:
+                                _append_warning_once(
+                                    run,
+                                    f"Failed to write job cache for '{curve.name}'/{method_id}: {_exception_text(exc)}.",
+                                )
+                        completed += 1
+                        _emit_progress(
+                            run,
+                            progress_callback,
+                            ProgressEvent(completed, total, curve.name, method_id, message="computed"),
+                        )
+            else:
+                used_workers = min(policy.workers, len(uncached_by_curve))
+
+                def _drain_with_executor(executor: Any, mode_name: str) -> bool:
+                    nonlocal completed, had_failure
+                    cancelled_mid = False
+                    run.workers_used = used_workers
+                    run.config_snapshot["compute_runtime"]["workers_used"] = used_workers
+                    run.config_snapshot["compute_runtime"]["execution_mode"] = mode_name
+
+                    pending_queue = list(uncached_by_curve)
+                    in_flight: dict[Future, tuple[CurveData, list[tuple[int, str, tuple[float, float] | None]]]] = {}
+
+                    while pending_queue or in_flight:
+                        while not cancelled_mid and pending_queue and len(in_flight) < used_workers:
+                            if _cancel_requested(run, cancel_requested):
+                                cancelled_mid = True
+                                break
+                            _ci, curve_obj, specs = pending_queue.pop(0)
+                            if mode_name == "process_pool":
+                                fut = executor.submit(_execute_curve_jobs_process_worker, curve_obj, specs, config)
+                            else:
+                                fut = executor.submit(_execute_curve_jobs_thread_worker, runner, curve_obj, specs, config)
+                            in_flight[fut] = (curve_obj, specs)
+
+                        if not in_flight:
+                            break
+                        done, _ = wait(in_flight.keys(), return_when=FIRST_COMPLETED)
+                        for fut in done:
+                            curve_obj, specs = in_flight.pop(fut)
+                            try:
+                                worker_rows = fut.result()
+                            except Exception as exc:
+                                err_text = _exception_text(exc)
+                                worker_rows = [(ji, mid, None, err_text) for ji, mid, _qr in specs]
+                            for job_index, method_id, raw_envelopes, err_text in worker_rows:
+                                decision = job_decisions[job_index]
+                                if raw_envelopes is None:
+                                    had_failure = True
+                                    envelopes = [
+                                        _failure_envelope(
+                                            curve_obj,
+                                            method_id,
+                                            decision.q_range,
+                                            err_text or "worker_execution_failed",
+                                        )
+                                    ]
+                                else:
+                                    envelopes = raw_envelopes
+                                envelopes = _apply_range_context(envelopes, decision)
+                                job_envelopes[job_index] = envelopes
+                                is_hard_fail = any(item.status in _PARTIAL_FAILURE_STATUSES for item in envelopes)
+                                if is_hard_fail:
+                                    had_failure = True
+                                c_key = job_cache_keys[job_index]
+                                if cache_root is not None and c_key is not None and not is_hard_fail:
+                                    try:
+                                        save_job_envelopes(cache_root, c_key, envelopes)
+                                    except Exception as exc:
+                                        _append_warning_once(
+                                            run,
+                                            f"Failed to write job cache for '{curve_obj.name}'/{method_id}: {_exception_text(exc)}.",
+                                        )
+                                completed += 1
+                                _emit_progress(
+                                    run,
+                                    progress_callback,
+                                    ProgressEvent(completed, total, curve_obj.name, method_id, message="computed"),
+                                )
+                            if not cancelled_mid and _cancel_requested(run, cancel_requested):
+                                cancelled_mid = True
+                                for pending_fut in list(in_flight):
+                                    pending_fut.cancel()
+                    return cancelled_mid
+
+                cancelled_parallel = False
+                if shared_pool is not None:
+                    try:
+                        cancelled_parallel = _drain_with_executor(shared_pool, "process_pool")
+                    except Exception as exc:
+                        _append_warning_once(
+                            run,
+                            f"Process pool execution failed ({_exception_text(exc)}); fell back to thread pool.",
+                        )
+                        remaining_curves: list[tuple[int, CurveData, list[tuple[int, str, tuple[float, float] | None]]]] = []
+                        for ci, curve_obj, specs in uncached_by_curve:
+                            rem = [spec for spec in specs if job_envelopes[spec[0]] is None]
+                            if rem:
+                                remaining_curves.append((ci, curve_obj, rem))
+                        uncached_by_curve = remaining_curves
+                        if uncached_by_curve:
+                            with ThreadPoolExecutor(max_workers=used_workers) as thread_exec:
+                                cancelled_parallel = _drain_with_executor(thread_exec, "thread_pool")
+                else:
+                    with ThreadPoolExecutor(max_workers=used_workers) as thread_exec:
+                        cancelled_parallel = _drain_with_executor(thread_exec, "thread_pool")
+
+                if cancelled_parallel or any(item is None for item in job_envelopes):
+                    for job_index, (curve_obj, method_id) in enumerate(jobs):
+                        run.range_audit.append(job_audit_rows[job_index])
+                        if job_envelopes[job_index] is not None:
+                            run.analyses.extend(job_envelopes[job_index] or [])
+                        else:
+                            decision = job_decisions[job_index]
+                            run.analyses.append(
+                                _apply_range_context(
+                                    [_cancelled_envelope(curve_obj, method_id, decision.q_range)],
+                                    decision,
+                                )[0]
+                            )
+                    _finish_cancelled(run)
+                    if cache_root is not None:
+                        save_run_checkpoint(cache_root, run)
+                    return run
+
+            # Assemble audit rows and envelopes in strict original (curve, method) order.
+            for job_index in range(total):
+                run.range_audit.append(job_audit_rows[job_index])
+                envelopes_row = job_envelopes[job_index]
+                if envelopes_row is not None:
+                    run.analyses.extend(envelopes_row)
+    finally:
+        if shared_pool is not None:
+            shared_pool.shutdown(wait=True)
 
     _link_related_local_features(run)
 

@@ -70,6 +70,10 @@ def config_fingerprint(config: AutoBatchConfig) -> str:
     """Stable hash of analysis-affecting config fields."""
 
     payload = asdict(config)
+    # Execution-scheduling fields do not change scientific outputs and must not
+    # invalidate cached envelopes when resuming with a different worker count.
+    for runtime_key in ("workers", "compute_backend", "gpu_device"):
+        payload.pop(runtime_key, None)
     # Paths are normalized to strings for portability.
     encoded = json.dumps(payload, sort_keys=True, default=_json_default, ensure_ascii=False)
     return hashlib.sha256(encoded.encode("utf-8")).hexdigest()[:16]
@@ -259,6 +263,9 @@ def save_run_checkpoint(cache_dir: str | Path, run: AutoBatchRun) -> Path:
         "main_model": run.main_model,
         "transition_flags": list(run.transition_flags),
         "sequence_results": dict(run.sequence_results or {}),
+        "compute_backend": run.compute_backend,
+        "gpu_device": run.gpu_device,
+        "workers_used": int(run.workers_used),
     }
     path = root / "run_checkpoint.json"
     _write_json_atomic(path, payload)
@@ -304,6 +311,12 @@ def load_run_checkpoint(cache_dir: str | Path) -> AutoBatchRun:
     run.main_model = payload.get("main_model")
     run.transition_flags = list(payload.get("transition_flags") or [])
     run.sequence_results = dict(payload.get("sequence_results") or {})
+    run.compute_backend = payload.get("compute_backend")
+    run.gpu_device = payload.get("gpu_device")
+    try:
+        run.workers_used = max(1, int(payload.get("workers_used", 1) or 1))
+    except (TypeError, ValueError):
+        run.workers_used = 1
     return run
 
 

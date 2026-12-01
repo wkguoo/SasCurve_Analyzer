@@ -134,6 +134,9 @@ class AutoBatchConfig:
     pr_dmax: float | None = None
     pr_regularization: float = 0.01
     pr_r_points: int = 80
+    workers: int | str = "auto"
+    compute_backend: str = "auto"
+    gpu_device: str = "auto"
 
     def __post_init__(self) -> None:
         if not self.batch_id.strip():
@@ -193,6 +196,31 @@ class AutoBatchConfig:
         if not 10 <= self.pr_r_points <= 1000:
             raise ValueError("pr_r_points must be an integer between 10 and 1000")
         self.pr_r_points = int(self.pr_r_points)
+        if isinstance(self.workers, bool):
+            raise ValueError("workers must be 'auto' or a positive integer")
+        if isinstance(self.workers, Integral):
+            if int(self.workers) < 1:
+                raise ValueError("workers must be 'auto' or a positive integer")
+            self.workers = int(self.workers)
+        elif isinstance(self.workers, str):
+            worker_text = self.workers.strip().lower()
+            if worker_text == "auto":
+                self.workers = "auto"
+            elif worker_text.isdigit() and int(worker_text) >= 1:
+                self.workers = int(worker_text)
+            else:
+                raise ValueError("workers must be 'auto' or a positive integer")
+        else:
+            raise ValueError("workers must be 'auto' or a positive integer")
+        if not isinstance(self.compute_backend, str):
+            raise ValueError("compute_backend must be one of auto, gpu, cuda, opencl, cpu")
+        backend_text = self.compute_backend.strip().lower()
+        if backend_text not in {"auto", "gpu", "cuda", "opencl", "cpu"}:
+            raise ValueError("compute_backend must be one of auto, gpu, cuda, opencl, cpu")
+        self.compute_backend = backend_text
+        if not isinstance(self.gpu_device, str):
+            raise ValueError("gpu_device must be a string")
+        self.gpu_device = self.gpu_device.strip() or "auto"
 
 
 @dataclass
@@ -219,6 +247,9 @@ class AutoBatchRun:
     # One row per scheduled curve-method job, including jobs that used the
     # effective boundary or were unable to obtain a method-specific window.
     range_audit: list[dict[str, Any]] = field(default_factory=list)
+    compute_backend: str | None = None
+    gpu_device: str | None = None
+    workers_used: int = 1
 
     @property
     def model_rankings(self) -> list[dict[str, Any]]:

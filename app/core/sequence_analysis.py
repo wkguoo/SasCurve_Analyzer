@@ -8,6 +8,7 @@ from typing import Any, Sequence
 import numpy as np
 
 from app.core.auto_batch_schema import AnalysisEnvelope, AnalysisStatus, AutoBatchConfig
+from app.core.compute import gpu_pairwise_distances, gpu_svd_or_pca
 from app.core.data_model import CurveData
 from app.core.transforms import normalize_q_unit
 
@@ -372,7 +373,8 @@ def _exploratory_statistics(
     standardized = data - np.mean(data, axis=0)
     scale = np.std(standardized, axis=0)
     standardized[:, scale > 0] /= scale[scale > 0]
-    u, singular, _ = np.linalg.svd(standardized, full_matrices=False)
+    compute_backend = getattr(config, "compute_backend", None)
+    u, singular, _ = gpu_svd_or_pca(standardized, backend=compute_backend)
     count = min(config.pca_components, len(curves), singular.size)
     scores = u[:, :count] * singular[:count]
     variance = singular**2
@@ -382,7 +384,8 @@ def _exploratory_statistics(
     centers = scores[rng.choice(len(curves), cluster_count, replace=False)].copy()
     labels = np.zeros(len(curves), dtype=int)
     for iteration in range(50):
-        new_labels = np.argmin(np.linalg.norm(scores[:, None, :] - centers[None, :, :], axis=2), axis=1)
+        distances = gpu_pairwise_distances(scores, centers, backend=compute_backend)
+        new_labels = np.argmin(distances, axis=1)
         if np.array_equal(new_labels, labels) and iteration:
             break
         labels = new_labels

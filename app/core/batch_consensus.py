@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor
 from dataclasses import dataclass
 from math import exp, isfinite, log
 from statistics import median
@@ -10,7 +11,16 @@ from typing import Any, Mapping
 from app.core.auto_batch_schema import AutoBatchConfig
 from app.core.batch_cache import curve_content_fingerprint
 from app.core.auto_regions import detect_auto_regions
+from app.core.compute import _worker_process_initializer, resolve_workers
 from app.core.data_model import AnalysisResult, CurveData
+
+
+_DEFAULT_DETECT_AUTO_REGIONS = detect_auto_regions
+
+
+def _detect_regions_worker(args: tuple[CurveData, tuple[float, float]]) -> AnalysisResult:
+    curve, q_range = args
+    return _DEFAULT_DETECT_AUTO_REGIONS(curve, q_range=q_range)
 
 
 LOG_Q_CENTER_CLUSTER_THRESHOLD = 0.35
@@ -187,6 +197,7 @@ def candidate_consensus(
 def resolve_consensus_regions(
     curves: list[CurveData], config: AutoBatchConfig, *,
     detections: DetectionResults | None = None,
+    executor: Any | None = None,
 ) -> dict[str, ConsensusRegion]:
     """Resolve supported batch q ranges from existing per-curve candidates.
 
@@ -198,12 +209,43 @@ def resolve_consensus_regions(
         consensus_type: [] for consensus_type in _AUTO_REGION_TYPE_TO_CONSENSUS_TYPE.values()
     }
     curve_ids = {str(curve.curve_id) for curve in curves}
-    for curve in curves:
+    effective_workers = resolve_workers(getattr(config, "workers", "auto"), n_tasks=max(1, len(curves)))
+    total_points = sum(int(len(curve.q)) for curve in curves)
+    can_parallel_process = (
+        detect_auto_regions is _DEFAULT_DETECT_AUTO_REGIONS
+        and effective_workers > 1
+        and len(curves) >= 4
+        and total_points >= 256
+    )
+
+    detection_results: list[AnalysisResult] = []
+    if can_parallel_process:
+        work_items = [(curve, config.effective_q_range) for curve in curves]
+        if executor is not None:
+            try:
+                detection_results = list(executor.map(_detect_regions_worker, work_items))
+            except Exception:
+                detection_results = []
+        else:
+            try:
+                with ProcessPoolExecutor(
+                    max_workers=effective_workers,
+                    initializer=_worker_process_initializer,
+                    initargs=("cpu", getattr(config, "gpu_device", "auto")),
+                ) as own_executor:
+                    detection_results = list(own_executor.map(_detect_regions_worker, work_items))
+            except Exception:
+                detection_results = []
+
+    for index, curve in enumerate(curves):
         key = None
         try:
             if detections is not None:
                 key = (id(curve), curve.curve_id, curve.name, curve_content_fingerprint(curve), tuple(config.effective_q_range))
-            detection = detect_auto_regions(curve, q_range=config.effective_q_range)
+            if detection_results:
+                detection = detection_results[index]
+            else:
+                detection = detect_auto_regions(curve, q_range=config.effective_q_range)
         except Exception:
             if detections is not None and key is not None:
                 detections[key] = None

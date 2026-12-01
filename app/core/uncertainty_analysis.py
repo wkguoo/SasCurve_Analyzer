@@ -14,6 +14,8 @@ from typing import Any
 
 import numpy as np
 
+from app.core.compute import gpu_bootstrap_linear_batch
+
 
 FitCallback = Callable[[np.ndarray], Any]
 RangeCallback = Callable[[tuple[float, float]], Any]
@@ -496,25 +498,76 @@ def bootstrap_fit(
         )
     successes: list[dict[str, float]] = []
     attempts: list[dict[str, Any]] = []
-    for attempt_index in range(count):
-        sampled_indices = generator.choice(base_indices, size=base_indices.size, replace=True)
-        try:
-            parameters, reason = _parameter_mapping(fit_callback(sampled_indices.copy()))
-        except Exception as exc:  # Optional callback failures must remain isolated.
-            parameters = None
-            reason = f"callback_exception:{type(exc).__name__}"
-        success = parameters is not None
-        if success:
-            successes.append(parameters)
-        attempts.append(
-            _attempt_row(
-                attempt_index=attempt_index,
-                success=success,
-                reason=reason,
-                parameters=parameters,
-                resampled_indices=sampled_indices,
-            )
+    linear_spec = getattr(fit_callback, "linear_fit_spec", None)
+    if isinstance(linear_spec, Mapping) and "x" in linear_spec and "y" in linear_spec:
+        x_spec = np.asarray(linear_spec["x"], dtype=float)
+        y_spec = np.asarray(linear_spec["y"], dtype=float)
+        w_spec = linear_spec.get("weights")
+        transform = linear_spec.get("parameter_transform")
+        compute_backend = _config_option(config, "compute_backend", linear_spec.get("compute_backend"))
+        force_gpu = bool(linear_spec.get("force_gpu", False))
+        idx_rows = np.vstack(
+            [generator.choice(base_indices, size=base_indices.size, replace=True) for _ in range(count)]
         )
+        slopes, intercepts, r2_vals = gpu_bootstrap_linear_batch(
+            x_spec,
+            y_spec,
+            idx_rows,
+            weights=w_spec,
+            backend=compute_backend,
+            force_gpu=force_gpu,
+        )
+        for attempt_index in range(count):
+            sampled_indices = idx_rows[attempt_index]
+            sl = float(slopes[attempt_index])
+            ic = float(intercepts[attempt_index])
+            r2 = float(r2_vals[attempt_index])
+            if not (np.isfinite(sl) and np.isfinite(ic)):
+                parameters = None
+                reason = "degenerate_bootstrap_resample"
+            else:
+                try:
+                    raw_out = (
+                        transform(sl, ic, r2)
+                        if callable(transform)
+                        else {"slope": sl, "intercept": ic, "R2": r2}
+                    )
+                    parameters, reason = _parameter_mapping(raw_out)
+                except Exception as exc:
+                    parameters = None
+                    reason = f"callback_exception:{type(exc).__name__}"
+            success = parameters is not None
+            if success:
+                successes.append(parameters)
+            attempts.append(
+                _attempt_row(
+                    attempt_index=attempt_index,
+                    success=success,
+                    reason=reason,
+                    parameters=parameters,
+                    resampled_indices=sampled_indices,
+                )
+            )
+    else:
+        for attempt_index in range(count):
+            sampled_indices = generator.choice(base_indices, size=base_indices.size, replace=True)
+            try:
+                parameters, reason = _parameter_mapping(fit_callback(sampled_indices.copy()))
+            except Exception as exc:  # Optional callback failures must remain isolated.
+                parameters = None
+                reason = f"callback_exception:{type(exc).__name__}"
+            success = parameters is not None
+            if success:
+                successes.append(parameters)
+            attempts.append(
+                _attempt_row(
+                    attempt_index=attempt_index,
+                    success=success,
+                    reason=reason,
+                    parameters=parameters,
+                    resampled_indices=sampled_indices,
+                )
+            )
     return _completed_summary(
         method="bootstrap",
         seed=computation_seed,
@@ -523,6 +576,77 @@ def bootstrap_fit(
         minimum_valid_fits=minimum,
         successes=successes,
         attempts=attempts,
+    )
+
+
+def bootstrap_linear_fit(
+    x: Sequence[float] | np.ndarray,
+    y: Sequence[float] | np.ndarray,
+    *,
+    weights: Sequence[float] | np.ndarray | None = None,
+    sample_count: int = 200,
+    seed: int = 12345,
+    enabled: bool = True,
+    minimum_valid_fits: int = 3,
+    parameter_transform: Callable[[float, float, float], Mapping[str, float]] | None = None,
+    config: Any | None = None,
+    compute_backend: str | None = None,
+    force_gpu: bool = False,
+) -> UncertaintySummary:
+    """GPU-batched reproducible bootstrap for linear SAXS regressions.
+
+    Evaluates all ``sample_count`` weighted or unweighted linear resamples in
+    parallel via :func:`app.core.compute.gpu_bootstrap_linear_batch`, preserving
+    the exact RNG draw order and :class:`UncertaintySummary` audit contract.
+    """
+    x_arr = np.asarray(x, dtype=float).reshape(-1)
+    y_arr = np.asarray(y, dtype=float).reshape(-1)
+    if x_arr.size == 0 or x_arr.size != y_arr.size:
+        sample_count_eff = _config_option(config, "bootstrap_samples", sample_count)
+        seed_eff = _config_option(config, "bootstrap_seed", seed)
+        enabled_eff = _config_option(config, "enable_bootstrap", enabled)
+        count = _positive_int(sample_count_eff, "sample_count")
+        minimum = _positive_int(minimum_valid_fits, "minimum_valid_fits")
+        if not isinstance(enabled_eff, (bool, np.bool_)):
+            raise ValueError("enabled must be a boolean")
+        computation_seed, _ = _seed_value(seed_eff)
+        if not enabled_eff:
+            return _disabled_summary(
+                method="bootstrap",
+                seed=computation_seed,
+                sample_count=count,
+                variant_count=0,
+                minimum_valid_fits=minimum,
+                reason="bootstrap_not_enabled",
+            )
+        return _invalid_summary(
+            method="bootstrap",
+            reason="x_and_y_must_be_non_empty_and_equal_length",
+            seed=computation_seed,
+            sample_count=count,
+            variant_count=0,
+            minimum_valid_fits=minimum,
+        )
+
+    def _linear_callback(_sampled_indices: np.ndarray) -> dict[str, float]:  # pragma: no cover - bypassed by linear_fit_spec
+        raise RuntimeError("linear_fit_spec batch path expected")
+
+    _linear_callback.included_indices = np.arange(x_arr.size, dtype=int)  # type: ignore[attr-defined]
+    _linear_callback.linear_fit_spec = {  # type: ignore[attr-defined]
+        "x": x_arr,
+        "y": y_arr,
+        "weights": None if weights is None else np.asarray(weights, dtype=float).reshape(-1),
+        "parameter_transform": parameter_transform,
+        "compute_backend": compute_backend,
+        "force_gpu": force_gpu,
+    }
+    return bootstrap_fit(
+        _linear_callback,
+        sample_count=sample_count,
+        seed=seed,
+        enabled=enabled,
+        minimum_valid_fits=minimum_valid_fits,
+        config=config,
     )
 
 
@@ -625,4 +749,4 @@ def range_sensitivity(
     )
 
 
-__all__ = ["UncertaintySummary", "bootstrap_fit", "range_sensitivity"]
+__all__ = ["UncertaintySummary", "bootstrap_fit", "bootstrap_linear_fit", "range_sensitivity"]
