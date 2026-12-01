@@ -42,6 +42,7 @@ def compute_pr(
     *,
     r_points: int = 80,
     compute_backend: str | None = None,
+    gpu_device: str | None = None,
     force_gpu: bool = False,
 ) -> AnalysisResult:
     if isinstance(dmax, bool):
@@ -127,6 +128,7 @@ def compute_pr(
                     r_candidate,
                     dr=dr,
                     backend=compute_backend,
+                    gpu_device=gpu_device,
                     force_gpu=force_gpu,
                 )
                 smooth = _second_difference_matrix(r_candidate.size)
@@ -142,6 +144,7 @@ def compute_pr(
                         kernel,
                         pr_candidate,
                         backend=compute_backend,
+                        gpu_device=gpu_device,
                         force_gpu=force_gpu,
                     )
                     residual_candidate = intensity - fit_candidate

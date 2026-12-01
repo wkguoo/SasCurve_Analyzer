@@ -3,8 +3,8 @@
 from __future__ import annotations
 
 import json
-from concurrent.futures import FIRST_COMPLETED, Future, ProcessPoolExecutor, ThreadPoolExecutor, wait
-from dataclasses import asdict, dataclass, field
+from concurrent.futures import FIRST_COMPLETED, BrokenExecutor, Future, ProcessPoolExecutor, ThreadPoolExecutor, wait
+from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
 from typing import Any, Callable, Mapping, Sequence
 
@@ -23,7 +23,13 @@ from app.core.auto_batch_schema import (
 from app.core.batch_cache import curve_content_fingerprint, job_cache_key, load_job_envelopes, save_job_envelopes, save_run_checkpoint
 from app.core.batch_consensus import DetectionResults, resolve_consensus_regions
 from app.core.batch_inputs import collect_batch_inputs
-from app.core.compute import _worker_process_initializer, resolve_compute_policy
+from app.core.compute import (
+    ComputeExecutionStats,
+    _worker_process_initializer,
+    resolve_compute_policy,
+    resolve_process_pool_workers,
+    track_compute_execution,
+)
 from app.core.io import TableReadCache
 from app.core.auto_regions import detect_auto_regions
 from app.core.data_model import CurveData, utc_now_iso
@@ -39,26 +45,28 @@ AnalysisRunner = Callable[
 
 _DEFAULT_ANALYSIS_RUNNER: AnalysisRunner = run_registered_analysis
 _DEFAULT_RESOLVE_CONSENSUS_REGIONS = resolve_consensus_regions
+_GPU_ELIGIBLE_BATCH_METHODS = frozenset({"pr", "correlation"})
 
 
 def _execute_curve_jobs_process_worker(
     curve: CurveData,
     method_specs: list[tuple[int, str, tuple[float, float] | None]],
     config: AutoBatchConfig,
-) -> list[tuple[int, str, list[AnalysisEnvelope] | None, str | None]]:
+) -> tuple[list[tuple[int, str, list[AnalysisEnvelope] | None, str | None]], dict[str, Any]]:
     """Top-level picklable worker executing all uncached jobs for one curve."""
     results: list[tuple[int, str, list[AnalysisEnvelope] | None, str | None]] = []
-    for job_index, method_id, q_range in method_specs:
-        try:
-            envelopes = _validate_runner_output(
-                run_registered_analysis(curve, method_id, q_range, config),
-                curve,
-                method_id,
-            )
-            results.append((job_index, method_id, envelopes, None))
-        except Exception as exc:
-            results.append((job_index, method_id, None, _exception_text(exc)))
-    return results
+    with track_compute_execution() as worker_stats:
+        for job_index, method_id, q_range in method_specs:
+            try:
+                envelopes = _validate_runner_output(
+                    run_registered_analysis(curve, method_id, q_range, config),
+                    curve,
+                    method_id,
+                )
+                results.append((job_index, method_id, envelopes, None))
+            except Exception as exc:
+                results.append((job_index, method_id, None, _exception_text(exc)))
+    return results, worker_stats.to_dict()
 
 
 def _execute_curve_jobs_thread_worker(
@@ -66,20 +74,21 @@ def _execute_curve_jobs_thread_worker(
     curve: CurveData,
     method_specs: list[tuple[int, str, tuple[float, float] | None]],
     config: AutoBatchConfig,
-) -> list[tuple[int, str, list[AnalysisEnvelope] | None, str | None]]:
-    """Thread worker for non-picklable custom ``analysis_runner`` callbacks."""
+) -> tuple[list[tuple[int, str, list[AnalysisEnvelope] | None, str | None]], dict[str, Any]]:
+    """Thread worker for non-picklable callbacks or shared-context GPU offload."""
     results: list[tuple[int, str, list[AnalysisEnvelope] | None, str | None]] = []
-    for job_index, method_id, q_range in method_specs:
-        try:
-            envelopes = _validate_runner_output(
-                runner(curve, method_id, q_range, config),
-                curve,
-                method_id,
-            )
-            results.append((job_index, method_id, envelopes, None))
-        except Exception as exc:
-            results.append((job_index, method_id, None, _exception_text(exc)))
-    return results
+    with track_compute_execution() as worker_stats:
+        for job_index, method_id, q_range in method_specs:
+            try:
+                envelopes = _validate_runner_output(
+                    runner(curve, method_id, q_range, config),
+                    curve,
+                    method_id,
+                )
+                results.append((job_index, method_id, envelopes, None))
+            except Exception as exc:
+                results.append((job_index, method_id, None, _exception_text(exc)))
+    return results, worker_stats.to_dict()
 
 
 _METHOD_REGION_TYPES = {
@@ -1160,24 +1169,35 @@ def run_auto_batch(
 
     # Resolve compute policy once before consensus + curve execution so a single
     # warm ProcessPoolExecutor can serve both stages without double-spawning.
+    # IMPORTANT: Do NOT stamp run.compute_backend from policy before execution!
+    # Actual backend / GPU device are finalized from tracked executed GPU ops.
     policy = resolve_compute_policy(
         backend=config.compute_backend,
         gpu_device=config.gpu_device,
         workers=config.workers,
         n_tasks=max(1, len(run.curves)),
     )
-    run.compute_backend = policy.resolved_backend
-    run.gpu_device = policy.gpu_device_label
-    run.workers_used = 1
-    run.config_snapshot["compute_runtime"] = {
-        "requested_backend": policy.requested_backend,
-        "resolved_backend": policy.resolved_backend,
-        "gpu_device": policy.gpu_device_label,
-        "workers_requested": config.workers,
-        "workers_used": 1,
-        "execution_mode": "sequential",
-        "fallback_reason": policy.fallback_reason,
-    }
+    run_stats = ComputeExecutionStats()
+    execution_mode = "sequential"
+    workers_used = 1
+    heterogeneous_gpu_offload = False
+    gpu_threads_used = 0
+
+    def _finalize_compute_runtime(*, all_from_cache: bool = False) -> None:
+        runtime = run_stats.resolve_runtime_summary(
+            policy,
+            execution_mode=execution_mode,
+            workers_used=workers_used,
+            all_from_cache=all_from_cache,
+            extra={
+                "heterogeneous_gpu_offload": heterogeneous_gpu_offload,
+                "gpu_threads": gpu_threads_used,
+            },
+        )
+        run.compute_backend = runtime["actual_backend"]
+        run.gpu_device = runtime["actual_gpu_device"]
+        run.workers_used = runtime["workers_used"]
+        run.config_snapshot["compute_runtime"] = runtime
 
     can_parallelize = (
         policy.workers > 1
@@ -1198,15 +1218,28 @@ def run_auto_batch(
             or len(run.curves) >= 4
         )
     )
-    worker_backend = "cpu" if config.compute_backend == "auto" else config.compute_backend
+    # Process workers stay pure-CPU (BLAS pinned to 1 thread) to prevent N
+    # processes from redundantly compiling OpenCL or contending for GPU VRAM.
+    # GPU-eligible methods (P(r), correlation) execute concurrently on the
+    # parent process's single warm GPU context via a dedicated GPU lane.
+    cpu_worker_config = replace(config, compute_backend="cpu")
     shared_pool: ProcessPoolExecutor | None = None
-    shared_pool_workers = min(policy.workers, len(run.curves)) if want_shared_process_pool else 1
-    if want_shared_process_pool:
+    is_auto_workers = isinstance(config.workers, str) and config.workers.strip().lower() == "auto"
+    shared_pool_workers = (
+        resolve_process_pool_workers(
+            policy.workers,
+            is_auto=is_auto_workers,
+            n_tasks=len(run.curves),
+        )
+        if want_shared_process_pool
+        else 1
+    )
+    if want_shared_process_pool and shared_pool_workers > 1:
         try:
             shared_pool = ProcessPoolExecutor(
                 max_workers=shared_pool_workers,
                 initializer=_worker_process_initializer,
-                initargs=(worker_backend, config.gpu_device),
+                initargs=("cpu", config.gpu_device),
             )
         except Exception as exc:
             shared_pool = None
@@ -1241,6 +1274,7 @@ def run_auto_batch(
         if _cancel_requested(run, cancel_requested):
             _append_cancelled_jobs(run, jobs)
             _finish_cancelled(run)
+            _finalize_compute_runtime()
             if cache_root is not None:
                 save_run_checkpoint(cache_root, run)
             return run
@@ -1253,6 +1287,7 @@ def run_auto_batch(
                 if _cancel_requested(run, cancel_requested):
                     _append_cancelled_jobs(run, jobs[job_index:])
                     _finish_cancelled(run)
+                    _finalize_compute_runtime()
                     if cache_root is not None:
                         save_run_checkpoint(cache_root, run)
                     return run
@@ -1278,16 +1313,18 @@ def run_auto_batch(
                             envelopes = None
 
                 if envelopes is None:
-                    try:
-                        envelopes = _validate_runner_output(
-                            runner(curve, method_id, q_range, config),
-                            curve,
-                            method_id,
-                        )
-                    except Exception as exc:
-                        had_failure = True
-                        reason = _exception_text(exc)
-                        envelopes = [_failure_envelope(curve, method_id, q_range, reason)]
+                    with track_compute_execution() as job_stats:
+                        try:
+                            envelopes = _validate_runner_output(
+                                runner(curve, method_id, q_range, config),
+                                curve,
+                                method_id,
+                            )
+                        except Exception as exc:
+                            had_failure = True
+                            reason = _exception_text(exc)
+                            envelopes = [_failure_envelope(curve, method_id, q_range, reason)]
+                    run_stats.merge(job_stats)
                     envelopes = _apply_range_context(envelopes, decision)
                     cacheable = not any(item.status in _PARTIAL_FAILURE_STATUSES for item in envelopes)
                     if cache_root is not None and cache_key is not None and cacheable:
@@ -1317,6 +1354,7 @@ def run_auto_batch(
                 if _cancel_requested(run, cancel_requested):
                     _append_cancelled_jobs(run, jobs[job_index + 1 :])
                     _finish_cancelled(run)
+                    _finalize_compute_runtime()
                     if cache_root is not None:
                         save_run_checkpoint(cache_root, run)
                     return run
@@ -1377,15 +1415,17 @@ def run_auto_batch(
                         if _cancel_requested(run, cancel_requested):
                             break
                         decision = job_decisions[job_index]
-                        try:
-                            envelopes = _validate_runner_output(
-                                runner(curve, method_id, q_range, config),
-                                curve,
-                                method_id,
-                            )
-                        except Exception as exc:
-                            had_failure = True
-                            envelopes = [_failure_envelope(curve, method_id, q_range, _exception_text(exc))]
+                        with track_compute_execution() as job_stats:
+                            try:
+                                envelopes = _validate_runner_output(
+                                    runner(curve, method_id, q_range, config),
+                                    curve,
+                                    method_id,
+                                )
+                            except Exception as exc:
+                                had_failure = True
+                                envelopes = [_failure_envelope(curve, method_id, q_range, _exception_text(exc))]
+                        run_stats.merge(job_stats)
                         envelopes = _apply_range_context(envelopes, decision)
                         job_envelopes[job_index] = envelopes
                         cacheable = not any(item.status in _PARTIAL_FAILURE_STATUSES for item in envelopes)
@@ -1407,84 +1447,179 @@ def run_auto_batch(
                             ProgressEvent(completed, total, curve.name, method_id, message="computed"),
                         )
             else:
-                used_workers = min(policy.workers, len(uncached_by_curve))
+                used_workers = (
+                    min(shared_pool_workers, len(uncached_by_curve))
+                    if shared_pool is not None
+                    else min(policy.workers, len(uncached_by_curve))
+                )
 
-                def _drain_with_executor(executor: Any, mode_name: str) -> bool:
+                def _consume_worker_rows(
+                    curve_obj: CurveData,
+                    worker_rows: list[tuple[int, str, list[AnalysisEnvelope] | None, str | None]],
+                ) -> None:
                     nonlocal completed, had_failure
+                    for job_index, method_id, raw_envelopes, err_text in worker_rows:
+                        decision = job_decisions[job_index]
+                        if raw_envelopes is None:
+                            had_failure = True
+                            envelopes = [
+                                _failure_envelope(
+                                    curve_obj,
+                                    method_id,
+                                    decision.q_range,
+                                    err_text or "worker_execution_failed",
+                                )
+                            ]
+                        else:
+                            envelopes = raw_envelopes
+                        envelopes = _apply_range_context(envelopes, decision)
+                        job_envelopes[job_index] = envelopes
+                        is_hard_fail = any(item.status in _PARTIAL_FAILURE_STATUSES for item in envelopes)
+                        if is_hard_fail:
+                            had_failure = True
+                        c_key = job_cache_keys[job_index]
+                        if cache_root is not None and c_key is not None and not is_hard_fail:
+                            try:
+                                save_job_envelopes(cache_root, c_key, envelopes)
+                            except Exception as exc:
+                                _append_warning_once(
+                                    run,
+                                    f"Failed to write job cache for '{curve_obj.name}'/{method_id}: {_exception_text(exc)}.",
+                                )
+                        completed += 1
+                        _emit_progress(
+                            run,
+                            progress_callback,
+                            ProgressEvent(completed, total, curve_obj.name, method_id, message="computed"),
+                        )
+
+                def _drain_with_executor(
+                    executor: Any,
+                    mode_name: str,
+                    *,
+                    worker_config: AutoBatchConfig,
+                    gpu_executor: Any | None = None,
+                    gpu_max_in_flight: int = 1,
+                ) -> bool:
+                    nonlocal execution_mode, workers_used, heterogeneous_gpu_offload, gpu_threads_used
                     cancelled_mid = False
-                    run.workers_used = used_workers
-                    run.config_snapshot["compute_runtime"]["workers_used"] = used_workers
-                    run.config_snapshot["compute_runtime"]["execution_mode"] = mode_name
+                    execution_mode = mode_name
+                    workers_used = used_workers
 
-                    pending_queue = list(uncached_by_curve)
-                    in_flight: dict[Future, tuple[CurveData, list[tuple[int, str, tuple[float, float] | None]]]] = {}
+                    if gpu_executor is not None and mode_name == "process_pool":
+                        heterogeneous_gpu_offload = True
+                        gpu_threads_used = gpu_max_in_flight
+                        cpu_queue: list[tuple[CurveData, list[tuple[int, str, tuple[float, float] | None]]]] = []
+                        gpu_queue: list[tuple[CurveData, list[tuple[int, str, tuple[float, float] | None]]]] = []
+                        for _ci, curve_obj, specs in uncached_by_curve:
+                            c_specs = [s for s in specs if s[1] not in _GPU_ELIGIBLE_BATCH_METHODS]
+                            g_specs = [s for s in specs if s[1] in _GPU_ELIGIBLE_BATCH_METHODS]
+                            if c_specs:
+                                cpu_queue.append((curve_obj, c_specs))
+                            if g_specs:
+                                gpu_queue.append((curve_obj, g_specs))
+                    else:
+                        cpu_queue = [(curve_obj, specs) for _ci, curve_obj, specs in uncached_by_curve]
+                        gpu_queue = []
 
-                    while pending_queue or in_flight:
-                        while not cancelled_mid and pending_queue and len(in_flight) < used_workers:
+                    in_flight: dict[Future, tuple[str, CurveData, list[tuple[int, str, tuple[float, float] | None]]]] = {}
+                    cpu_active = 0
+                    gpu_active = 0
+
+                    while cpu_queue or gpu_queue or in_flight:
+                        while not cancelled_mid and cpu_queue and cpu_active < used_workers:
                             if _cancel_requested(run, cancel_requested):
                                 cancelled_mid = True
                                 break
-                            _ci, curve_obj, specs = pending_queue.pop(0)
+                            curve_obj, specs = cpu_queue.pop(0)
                             if mode_name == "process_pool":
-                                fut = executor.submit(_execute_curve_jobs_process_worker, curve_obj, specs, config)
+                                fut = executor.submit(
+                                    _execute_curve_jobs_process_worker, curve_obj, specs, worker_config
+                                )
                             else:
-                                fut = executor.submit(_execute_curve_jobs_thread_worker, runner, curve_obj, specs, config)
-                            in_flight[fut] = (curve_obj, specs)
+                                fut = executor.submit(
+                                    _execute_curve_jobs_thread_worker, runner, curve_obj, specs, worker_config
+                                )
+                            in_flight[fut] = ("cpu", curve_obj, specs)
+                            cpu_active += 1
+
+                        while (
+                            not cancelled_mid
+                            and gpu_executor is not None
+                            and gpu_queue
+                            and gpu_active < gpu_max_in_flight
+                        ):
+                            if _cancel_requested(run, cancel_requested):
+                                cancelled_mid = True
+                                break
+                            curve_obj, specs = gpu_queue.pop(0)
+                            fut = gpu_executor.submit(
+                                _execute_curve_jobs_thread_worker, runner, curve_obj, specs, config
+                            )
+                            in_flight[fut] = ("gpu", curve_obj, specs)
+                            gpu_active += 1
 
                         if not in_flight:
                             break
                         done, _ = wait(in_flight.keys(), return_when=FIRST_COMPLETED)
                         for fut in done:
-                            curve_obj, specs = in_flight.pop(fut)
+                            lane, curve_obj, specs = in_flight.pop(fut)
+                            if lane == "gpu":
+                                gpu_active -= 1
+                            else:
+                                cpu_active -= 1
                             try:
-                                worker_rows = fut.result()
+                                worker_rows, worker_stats = fut.result()
+                                run_stats.merge(worker_stats)
+                            except BrokenExecutor:
+                                # Pool infrastructure failure (e.g. OS commit limit):
+                                # cancel in-flight pool futures and propagate so the
+                                # outer fallback recovers remaining jobs in threads!
+                                for pending_fut in list(in_flight):
+                                    pending_fut.cancel()
+                                raise
                             except Exception as exc:
                                 err_text = _exception_text(exc)
                                 worker_rows = [(ji, mid, None, err_text) for ji, mid, _qr in specs]
-                            for job_index, method_id, raw_envelopes, err_text in worker_rows:
-                                decision = job_decisions[job_index]
-                                if raw_envelopes is None:
-                                    had_failure = True
-                                    envelopes = [
-                                        _failure_envelope(
-                                            curve_obj,
-                                            method_id,
-                                            decision.q_range,
-                                            err_text or "worker_execution_failed",
-                                        )
-                                    ]
-                                else:
-                                    envelopes = raw_envelopes
-                                envelopes = _apply_range_context(envelopes, decision)
-                                job_envelopes[job_index] = envelopes
-                                is_hard_fail = any(item.status in _PARTIAL_FAILURE_STATUSES for item in envelopes)
-                                if is_hard_fail:
-                                    had_failure = True
-                                c_key = job_cache_keys[job_index]
-                                if cache_root is not None and c_key is not None and not is_hard_fail:
-                                    try:
-                                        save_job_envelopes(cache_root, c_key, envelopes)
-                                    except Exception as exc:
-                                        _append_warning_once(
-                                            run,
-                                            f"Failed to write job cache for '{curve_obj.name}'/{method_id}: {_exception_text(exc)}.",
-                                        )
-                                completed += 1
-                                _emit_progress(
-                                    run,
-                                    progress_callback,
-                                    ProgressEvent(completed, total, curve_obj.name, method_id, message="computed"),
-                                )
+                            _consume_worker_rows(curve_obj, worker_rows)
                             if not cancelled_mid and _cancel_requested(run, cancel_requested):
                                 cancelled_mid = True
                                 for pending_fut in list(in_flight):
                                     pending_fut.cancel()
                     return cancelled_mid
 
+                gpu_policy_active = (
+                    policy.resolved_backend in {"opencl", "cupy", "torch"}
+                    and policy.selected_gpu is not None
+                )
+                has_gpu_methods = gpu_policy_active and any(
+                    method_id in _GPU_ELIGIBLE_BATCH_METHODS
+                    for _ci, _c, specs in uncached_by_curve
+                    for _ji, method_id, _qr in specs
+                )
+
                 cancelled_parallel = False
                 if shared_pool is not None:
                     try:
-                        cancelled_parallel = _drain_with_executor(shared_pool, "process_pool")
+                        if has_gpu_methods:
+                            # Single dedicated GPU offload thread in the parent process
+                            # avoids OpenCL queue / LAPACK dgelsd multi-thread contention
+                            # while running concurrently with the CPU ProcessPoolExecutor.
+                            gpu_threads = 1
+                            with ThreadPoolExecutor(max_workers=gpu_threads) as gpu_exec:
+                                cancelled_parallel = _drain_with_executor(
+                                    shared_pool,
+                                    "process_pool",
+                                    worker_config=cpu_worker_config,
+                                    gpu_executor=gpu_exec,
+                                    gpu_max_in_flight=gpu_threads,
+                                )
+                        else:
+                            cancelled_parallel = _drain_with_executor(
+                                shared_pool,
+                                "process_pool",
+                                worker_config=cpu_worker_config,
+                            )
                     except Exception as exc:
                         _append_warning_once(
                             run,
@@ -1498,10 +1633,14 @@ def run_auto_batch(
                         uncached_by_curve = remaining_curves
                         if uncached_by_curve:
                             with ThreadPoolExecutor(max_workers=used_workers) as thread_exec:
-                                cancelled_parallel = _drain_with_executor(thread_exec, "thread_pool")
+                                cancelled_parallel = _drain_with_executor(
+                                    thread_exec, "thread_pool", worker_config=config
+                                )
                 else:
                     with ThreadPoolExecutor(max_workers=used_workers) as thread_exec:
-                        cancelled_parallel = _drain_with_executor(thread_exec, "thread_pool")
+                        cancelled_parallel = _drain_with_executor(
+                            thread_exec, "thread_pool", worker_config=config
+                        )
 
                 if cancelled_parallel or any(item is None for item in job_envelopes):
                     for job_index, (curve_obj, method_id) in enumerate(jobs):
@@ -1517,6 +1656,7 @@ def run_auto_batch(
                                 )[0]
                             )
                     _finish_cancelled(run)
+                    _finalize_compute_runtime()
                     if cache_root is not None:
                         save_run_checkpoint(cache_root, run)
                     return run
@@ -1545,15 +1685,18 @@ def run_auto_batch(
         )
 
     if config.enable_sequence_analysis:
-        try:
-            run.sequence_results = analyze_sequence(run.curves, run.analyses, config)
-            for warning in run.sequence_results.get("warnings", []):
-                _append_warning_once(run, str(warning))
-        except Exception as exc:
-            had_failure = True
-            run.sequence_results = {"status": "invalid", "invalid_reason": _exception_text(exc)}
-            _append_warning_once(run, f"Sequence analysis failed: {_exception_text(exc)}.")
+        with track_compute_execution() as seq_stats:
+            try:
+                run.sequence_results = analyze_sequence(run.curves, run.analyses, config)
+                for warning in run.sequence_results.get("warnings", []):
+                    _append_warning_once(run, str(warning))
+            except Exception as exc:
+                had_failure = True
+                run.sequence_results = {"status": "invalid", "invalid_reason": _exception_text(exc)}
+                _append_warning_once(run, f"Sequence analysis failed: {_exception_text(exc)}.")
+        run_stats.merge(seq_stats)
 
+    _finalize_compute_runtime(all_from_cache=(len(jobs) > 0 and cache_hits == len(jobs)))
     run.status = _finalize_batch_status(run, had_failure=had_failure)
     run.finished_at = utc_now_iso()
     if cache_hits:

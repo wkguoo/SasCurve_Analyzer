@@ -176,6 +176,7 @@ class DeepAnalysisTab(QWidget):
             )
             return
 
+        runtime = dict(results[0].parameters.get("compute_runtime") or {}) if results else {}
         for result in results:
             self.main_window.project.add_analysis_result(result)
         self.main_window.project.add_history_record(
@@ -191,13 +192,34 @@ class DeepAnalysisTab(QWidget):
                     "regularization": options.regularization,
                     "contrast": contrast,
                     "absolute_intensity": options.absolute_intensity,
+                    "compute_runtime": runtime,
                 },
                 warnings=[warning for result in results for warning in result.warnings],
             )
         )
         self.main_window.records_tab.refresh()
         self.main_window.mark_project_dirty()
-        self.output.setPlainText("\n\n".join(self._format_result(result) for result in results))
+        blocks = []
+        runtime_line = self._format_compute_runtime(runtime)
+        if runtime_line:
+            blocks.append(runtime_line)
+        blocks.extend(self._format_result(result) for result in results)
+        self.output.setPlainText("\n\n".join(blocks))
+
+    @staticmethod
+    def _format_compute_runtime(runtime: dict) -> str:
+        if not runtime:
+            return ""
+        backend = str(runtime.get("actual_backend") or runtime.get("resolved_backend") or "cpu").upper()
+        gpu_device = runtime.get("actual_gpu_device") or runtime.get("gpu_device")
+        gpu_ops = int(runtime.get("gpu_ops_executed", 0) or 0)
+        cpu_ops = int(runtime.get("cpu_ops_executed", 0) or 0)
+        workers_used = int(runtime.get("workers_used", 1) or 1)
+        fallback_reason = runtime.get("fallback_reason")
+        if gpu_ops > 0 and gpu_device:
+            return f"实际计算后端：{backend}（{gpu_device}，GPU 核调用 {gpu_ops} 次，CPU 核调用 {cpu_ops} 次，线程数 {workers_used}）"
+        reason_text = f"，原因：{fallback_reason}" if fallback_reason else ""
+        return f"实际计算后端：{backend}（GPU 核调用 {gpu_ops} 次，CPU 核调用 {cpu_ops} 次，线程数 {workers_used}{reason_text}）"
 
     def _format_result(self, result) -> str:
         lines = [

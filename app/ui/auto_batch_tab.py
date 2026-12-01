@@ -39,6 +39,7 @@ class BatchWorker(QObject):
         self.output = output
         self.config = config
         self._cancel_event = Event()
+        self.last_compute_runtime: dict = {}
 
     @Slot()
     def cancel(self) -> None:
@@ -80,6 +81,7 @@ class BatchWorker(QObject):
                 sum(item.status in failed_or_unfinished for item in result.analyses)
                 + len(result.failed_inputs)
             )
+            self.last_compute_runtime = dict(result.config_snapshot.get("compute_runtime") or {})
             self.completed.emit(str(target), result.status, success_count, failure_count)
         except Exception as exc:
             self.failed.emit(str(exc) or exc.__class__.__name__)
@@ -268,9 +270,33 @@ class AutoBatchTab(QWidget):
             "failed": "分析失败",
         }
         heading = headings.get(status, "分析结束")
-        self.output.setPlainText(
-            f"{heading}。\n状态：{status}\n成功结果：{successes}\n失败或未完成：{failures}\n结果包：{path}"
-        )
+        runtime = dict(getattr(self.worker, "last_compute_runtime", None) or {})
+        runtime_line = self._format_compute_runtime(runtime)
+        lines = [
+            f"{heading}。",
+            f"状态：{status}",
+            f"成功结果：{successes}",
+            f"失败或未完成：{failures}",
+        ]
+        if runtime_line:
+            lines.append(runtime_line)
+        lines.append(f"结果包：{path}")
+        self.output.setPlainText("\n".join(lines))
+
+    @staticmethod
+    def _format_compute_runtime(runtime: dict) -> str:
+        if not runtime:
+            return ""
+        backend = str(runtime.get("actual_backend") or runtime.get("resolved_backend") or "cpu").upper()
+        gpu_device = runtime.get("actual_gpu_device") or runtime.get("gpu_device")
+        gpu_ops = int(runtime.get("gpu_ops_executed", 0) or 0)
+        cpu_ops = int(runtime.get("cpu_ops_executed", 0) or 0)
+        workers_used = int(runtime.get("workers_used", 1) or 1)
+        fallback_reason = runtime.get("fallback_reason")
+        if gpu_ops > 0 and gpu_device:
+            return f"实际计算后端：{backend}（{gpu_device}，GPU 核调用 {gpu_ops} 次，CPU 核调用 {cpu_ops} 次，并行工作数 {workers_used}）"
+        reason_text = f"，原因：{fallback_reason}" if fallback_reason else ""
+        return f"实际计算后端：{backend}（GPU 核调用 {gpu_ops} 次，CPU 核调用 {cpu_ops} 次，并行工作数 {workers_used}{reason_text}）"
 
     @Slot(str)
     def on_failed(self, reason: str) -> None:

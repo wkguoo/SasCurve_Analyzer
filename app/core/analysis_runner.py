@@ -1001,6 +1001,7 @@ def _run_pr(curve: CurveData, q_range: tuple[float, float], config: AutoBatchCon
             regularization=config.pr_regularization,
             r_points=config.pr_r_points,
             compute_backend=getattr(config, "compute_backend", None),
+            gpu_device=getattr(config, "gpu_device", None),
         )
     return compute_pr(
         curve,
@@ -1016,7 +1017,10 @@ def _run_correlation(curve: CurveData, q_range: tuple[float, float], config: Aut
         return compute_correlation_function(
             curve,
             q_range,
-            options={"compute_backend": getattr(config, "compute_backend", None)},
+            options={
+                "compute_backend": getattr(config, "compute_backend", None),
+                "gpu_device": getattr(config, "gpu_device", None),
+            },
         )
     return compute_correlation_function(curve, q_range)
 

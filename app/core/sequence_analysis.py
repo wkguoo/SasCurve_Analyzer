@@ -374,7 +374,8 @@ def _exploratory_statistics(
     scale = np.std(standardized, axis=0)
     standardized[:, scale > 0] /= scale[scale > 0]
     compute_backend = getattr(config, "compute_backend", None)
-    u, singular, _ = gpu_svd_or_pca(standardized, backend=compute_backend)
+    gpu_device = getattr(config, "gpu_device", None)
+    u, singular, _ = gpu_svd_or_pca(standardized, backend=compute_backend, gpu_device=gpu_device)
     count = min(config.pca_components, len(curves), singular.size)
     scores = u[:, :count] * singular[:count]
     variance = singular**2
@@ -384,7 +385,7 @@ def _exploratory_statistics(
     centers = scores[rng.choice(len(curves), cluster_count, replace=False)].copy()
     labels = np.zeros(len(curves), dtype=int)
     for iteration in range(50):
-        distances = gpu_pairwise_distances(scores, centers, backend=compute_backend)
+        distances = gpu_pairwise_distances(scores, centers, backend=compute_backend, gpu_device=gpu_device)
         new_labels = np.argmin(distances, axis=1)
         if np.array_equal(new_labels, labels) and iteration:
             break

@@ -1,25 +1,25 @@
 # Optional GPU + multi-core CPU acceleration dependencies for SasCurve_Analyzer.
 # Base scientific dependencies remain in requirements.txt / requirements-headless.txt.
 
-# Day-1 FP64 OpenCL acceleration on both NVIDIA GTX 10-series (Pascal) and
-# NVIDIA RTX 5060 Ti (Blackwell sm_120) via driver JIT — no toolkit lock-in:
+# Day-1 FP64 OpenCL acceleration via driver JIT (verified on NVIDIA GTX 1070;
+# forward-compatible with newer discrete GPUs via driver JIT without toolkit lock-in):
 pyopencl>=2024.1
 
-# Accurate physical-core / RAM detection for multi-core batch worker sizing:
+# Accurate physical-core / RAM detection for dynamic multi-core batch worker sizing:
 psutil>=5.9
 
 # ---------------------------------------------------------------------------
-# Optional NVIDIA CUDA backends (especially for RTX 5060 Ti Blackwell sm_120):
+# Optional NVIDIA CUDA backends (choose wheels matching your installed NVIDIA
+# driver and GPU architecture; not benchmarked on Blackwell sm_120 hardware yet):
 #
-# 1) CuPy (CUDA 12.x / 13.x — install the wheel matching your NVIDIA driver):
+# 1) CuPy (match your local CUDA runtime / driver):
 #      pip install cupy-cuda12x
-#    or (CUDA 13.x when released for your Python version):
-#      pip install cupy-cuda13x
 #
-# 2) PyTorch with CUDA 12.8+ (required for Blackwell sm_120 native kernels):
-#      pip install --index-url https://download.pytorch.org/whl/cu128 torch
+# 2) PyTorch with CUDA support matching your GPU compute capability:
+#      https://pytorch.org/get-started/locally/
 #
-# Note: If a PyTorch CUDA wheel lacks sm_120 kernels, SasCurve_Analyzer catches
-# the runtime smoke-test failure automatically and falls back cleanly to
-# PyOpenCL (driver JIT) or NumPy CPU without crashing.
+# Note: CPU-only PyTorch wheels are skipped via lightweight version metadata
+# inspection without loading torch DLLs. If a CUDA wheel lacks kernels for the
+# active GPU, SasCurve_Analyzer catches the live FP64 smoke-test failure
+# automatically and falls back cleanly to PyOpenCL or NumPy CPU without crashing.
 # ---------------------------------------------------------------------------

@@ -18,6 +18,7 @@ from app.core.auto_batch_schema import AnalysisEnvelope, AnalysisStatus, AutoBat
 from app.core.batch_cache import config_fingerprint, load_run_checkpoint, save_run_checkpoint
 from app.core.compute import (
     ComputeCapabilities,
+    ComputeExecutionStats,
     GpuDeviceInfo,
     classify_gpu_device,
     detect_compute_capabilities,
@@ -34,12 +35,16 @@ from app.core.compute import (
     pin_single_thread_blas,
     rank_gpu_devices,
     resolve_compute_policy,
+    resolve_gpu_vram_budget_bytes,
+    resolve_gpu_worker_limit,
+    resolve_process_pool_workers,
     resolve_workers,
     run_compute_benchmark,
+    track_compute_execution,
 )
 from app.core.correlation import compute_correlation_function
 from app.core.data_model import CurveData
-from app.core.deep_analysis import DeepAnalysisOptions, run_deep_analysis
+from app.core.deep_analysis import DeepAnalysisOptions, run_deep_analysis, run_deep_analysis_with_runtime
 from app.core.model_fitting import fit_shape_model_complete, screen_model_initial_grid
 from app.core.pr_analysis import compute_pr
 from app.core.shape_models import evaluate_model, teubner_strey_model
@@ -511,7 +516,10 @@ def test_parallel_auto_batch_exact_deterministic_parity_vs_workers_1(tmp_path: P
 
     assert run_seq.workers_used == 1
     assert run_par.workers_used == 4
-    assert run_par.compute_backend in {"opencl", "cupy", "torch", "cpu"}
+    # Small 120-point batch without P(r)/correlation executes 0 GPU kernels -> MUST honestly report "cpu"!
+    assert run_par.compute_backend == "cpu"
+    assert run_par.gpu_device is None
+    assert run_par.config_snapshot["compute_runtime"]["gpu_ops_executed"] == 0
     assert run_par.config_snapshot["compute_runtime"]["execution_mode"] == "process_pool"
     assert callback_threads == {parent_tid}
     assert progress_events[-1].completed_units == progress_events[-1].total_units
@@ -637,3 +645,289 @@ def test_live_benchmark_function_direct() -> None:
     assert len(report["benchmarks"]) == 5
     for row in report["benchmarks"]:
         assert row["max_abs_diff"] < 1e-8
+
+
+# ---------------------------------------------------------------------------
+# 5. Round-2 Honesty, Runtime Fallback, Dynamic Sizing & 2D Reduce Kernels
+# ---------------------------------------------------------------------------
+
+
+def test_honest_auto_batch_small_and_cpu_only_never_claims_gpu(tmp_path: Path) -> None:
+    """Small-curve or CPU-only batches must NEVER falsely stamp compute_backend='opencl'."""
+    data_dir = tmp_path / "small_inputs"
+    data_dir.mkdir()
+    _write_synthetic_series(data_dir, n_curves=4, n_points=80)
+
+    # (a) CPU-only workload (Guinier/Porod/etc., no P(r) or K(r)): 0 GPU ops -> 'cpu'
+    cfg_cpu_workload = AutoBatchConfig(
+        batch_id="honest-cpu-only",
+        effective_q_range=(0.005, 0.25),
+        enable_shape_models=False,
+        enable_pr=False,
+        enable_correlation=False,
+        workers=2,
+        compute_backend="auto",
+    )
+    run_cpu_workload = run_auto_batch(data_dir, cfg_cpu_workload)
+    rt_cpu = run_cpu_workload.config_snapshot["compute_runtime"]
+    assert run_cpu_workload.compute_backend == "cpu"
+    assert run_cpu_workload.gpu_device is None
+    assert rt_cpu["actual_backend"] == "cpu"
+    assert rt_cpu["gpu_ops_executed"] == 0
+    assert rt_cpu["fallback_reason"] == "cpu_only_workload"
+    if _has_live_gpu():
+        assert rt_cpu["policy_backend"] in {"opencl", "cupy", "torch"}
+
+    # (b) P(r) enabled on small curves (80 x 40 = 3,200 < GPU_SINC_MIN_ELEMENTS):
+    #     must honestly report 'cpu' + 'below_gpu_threshold' in both sequential and parallel modes!
+    for w in (1, 2):
+        cfg_small_pr = AutoBatchConfig(
+            batch_id=f"honest-small-pr-w{w}",
+            effective_q_range=(0.005, 0.25),
+            enable_shape_models=False,
+            enable_pr=True,
+            pr_dmax=100.0,
+            pr_r_points=40,
+            workers=w,
+            compute_backend="auto",
+        )
+        run_small = run_auto_batch(data_dir, cfg_small_pr)
+        rt_small = run_small.config_snapshot["compute_runtime"]
+        assert run_small.compute_backend == "cpu"
+        assert run_small.gpu_device is None
+        assert rt_small["gpu_ops_executed"] == 0
+        assert rt_small["cpu_ops_executed"] > 0
+        assert rt_small["below_threshold_ops"] > 0
+        assert "below_gpu_threshold" in str(rt_small["fallback_reason"])
+
+
+def test_honest_auto_batch_large_curve_reports_actual_gpu(tmp_path: Path) -> None:
+    """Large-curve batches crossing GPU thresholds honestly report the live GPU backend."""
+    data_dir = tmp_path / "large_inputs"
+    data_dir.mkdir()
+    # 2,500 q-points: P(r) sinc = 2500 x 80 = 200,000 (>= 131,072);
+    #                 K(r) cosine = 2500 x 200 = 500,000 (>= 320,000).
+    _write_synthetic_series(data_dir, n_curves=2, n_points=2500)
+
+    cfg_pr = AutoBatchConfig(
+        batch_id="honest-large-pr",
+        sample_type="unknown",
+        effective_q_range=(0.005, 0.25),
+        enable_shape_models=False,
+        enable_pr=True,
+        pr_dmax=100.0,
+        pr_r_points=80,
+        workers=2,
+        compute_backend="auto",
+    )
+    run_pr = run_auto_batch(data_dir, cfg_pr)
+    rt_pr = run_pr.config_snapshot["compute_runtime"]
+
+    cfg_corr = AutoBatchConfig(
+        batch_id="honest-large-corr",
+        sample_type="two_phase",
+        effective_q_range=(0.005, 0.25),
+        enable_shape_models=False,
+        enable_correlation=True,
+        workers=2,
+        compute_backend="auto",
+    )
+    run_corr = run_auto_batch(data_dir, cfg_corr)
+    rt_corr = run_corr.config_snapshot["compute_runtime"]
+
+    if _has_live_gpu():
+        assert run_pr.compute_backend in {"opencl", "cupy", "torch"}
+        assert run_pr.gpu_device is not None
+        assert rt_pr["gpu_ops_executed"] == 2
+        assert rt_pr["gpu_ops_by_kernel"].get("sinc_kernel", 0) == 2
+        assert rt_pr["actual_gpu_device"] == run_pr.gpu_device
+        assert rt_pr["heterogeneous_gpu_offload"] is True
+
+        assert run_corr.compute_backend in {"opencl", "cupy", "torch"}
+        assert run_corr.gpu_device is not None
+        assert rt_corr["gpu_ops_executed"] == 2
+        assert rt_corr["gpu_ops_by_kernel"].get("cosine_transform", 0) == 2
+    else:
+        assert run_pr.compute_backend == "cpu"
+        assert rt_pr["gpu_ops_executed"] == 0
+        assert run_corr.compute_backend == "cpu"
+        assert rt_corr["gpu_ops_executed"] == 0
+
+
+def test_simulated_runtime_opencl_failure_falls_back_honestly(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Runtime OpenCL failure falls back cleanly to CPU and honestly records error reason."""
+    fake_gpu = GpuDeviceInfo(
+        backend="opencl",
+        device_id="0:0",
+        platform_index=0,
+        device_index=0,
+        platform_name="NVIDIA CUDA",
+        name="Mock Discrete GPU",
+        vendor="NVIDIA Corporation",
+        device_type="gpu",
+        is_discrete=True,
+        is_integrated=False,
+        is_nvidia=True,
+        compute_units=16,
+        vram_mb=8192.0,
+        fp64_supported=True,
+        smoke_test_ok=True,
+    )
+    fake_caps = ComputeCapabilities(
+        cpu_physical_cores=8,
+        cpu_logical_threads=16,
+        cpu_brand="TestCPU",
+        ram_total_gb=32.0,
+        cupy_available=False,
+        torch_cuda_available=False,
+        pyopencl_available=True,
+        devices=(fake_gpu,),
+        preferred_gpu=fake_gpu,
+    )
+    monkeypatch.setattr(compute_mod, "detect_compute_capabilities", lambda force_refresh=False: fake_caps)
+
+    def _boom_opencl(_p: int, _d: int):
+        raise RuntimeError("simulated OpenCL CL_OUT_OF_RESOURCES")
+
+    monkeypatch.setattr(compute_mod, "_get_opencl_runtime", _boom_opencl)
+
+    # 1. Direct kernel tracker records CPU fallback + runtime error
+    q_big = np.linspace(0.005, 0.25, 2000, dtype=np.float64)
+    r_big = np.linspace(0.0, 120.0, 80, dtype=np.float64)
+    with track_compute_execution() as direct_stats:
+        k_out = gpu_sinc_kernel(q_big, r_big, dr=float(r_big[1] - r_big[0]), backend="opencl", force_gpu=True)
+    assert k_out.shape == (2000, 80)
+    assert np.all(np.isfinite(k_out))
+    assert direct_stats.gpu_ops_executed == 0
+    assert direct_stats.cpu_ops_executed == 1
+    assert direct_stats.runtime_fallback_ops == 1
+    assert any("CL_OUT_OF_RESOURCES" in err for err in direct_stats.runtime_errors)
+
+    # 2. run_auto_batch (both sequential & hybrid parallel) honestly reports cpu + fallback_reason
+    data_dir = tmp_path / "fail_inputs"
+    data_dir.mkdir()
+    _write_synthetic_series(data_dir, n_curves=2, n_points=2000)
+
+    for w in (1, 2):
+        cfg = AutoBatchConfig(
+            batch_id=f"ocl-fail-w{w}",
+            effective_q_range=(0.005, 0.25),
+            enable_shape_models=False,
+            enable_pr=True,
+            pr_dmax=100.0,
+            pr_r_points=80,
+            workers=w,
+            compute_backend="opencl",
+        )
+        run = run_auto_batch(data_dir, cfg)
+        rt = run.config_snapshot["compute_runtime"]
+        assert run.compute_backend == "cpu"
+        assert run.gpu_device is None
+        assert rt["policy_backend"] == "opencl"
+        assert rt["gpu_ops_executed"] == 0
+        assert rt["runtime_fallback_ops"] >= 2
+        assert "CL_OUT_OF_RESOURCES" in str(rt["fallback_reason"])
+
+    # 3. run_deep_analysis_with_runtime honestly reports cpu + fallback_reason
+    curve = CurveData.create(
+        name="deep_fail",
+        q=q_big,
+        intensity=evaluate_model("sphere", q_big, [20.0, 15.0, 0.1]),
+    )
+    deep_res, deep_rt = run_deep_analysis_with_runtime(
+        curve,
+        DeepAnalysisOptions(
+            sample_type="particle",
+            shape_model="none",
+            dmax=100.0,
+            workers=2,
+            compute_backend="opencl",
+        ),
+    )
+    assert len(deep_res) >= 1
+    assert deep_rt["actual_backend"] == "cpu"
+    assert deep_rt["gpu_device"] is None
+    assert deep_rt["gpu_ops_executed"] == 0
+    assert "CL_OUT_OF_RESOURCES" in str(deep_rt["fallback_reason"])
+
+
+def test_deep_analysis_honest_runtime_small_vs_large() -> None:
+    q_small = np.geomspace(0.01, 0.3, 120)
+    c_small = CurveData.create(name="deep_small", q=q_small, intensity=evaluate_model("sphere", q_small, [20.0, 15.0, 0.1]))
+    _, rt_small = run_deep_analysis_with_runtime(
+        c_small,
+        DeepAnalysisOptions(sample_type="particle", shape_model="none", dmax=100.0, workers="auto", compute_backend="auto"),
+    )
+    assert rt_small["actual_backend"] == "cpu"
+    assert rt_small["gpu_device"] is None
+    assert rt_small["gpu_ops_executed"] == 0
+    assert "below_gpu_threshold" in str(rt_small["fallback_reason"])
+
+    q_large = np.geomspace(0.005, 0.3, 2500)
+    c_large = CurveData.create(name="deep_large", q=q_large, intensity=evaluate_model("sphere", q_large, [20.0, 15.0, 0.1]))
+    res_large, rt_large = run_deep_analysis_with_runtime(
+        c_large,
+        DeepAnalysisOptions(sample_type="particle", shape_model="none", dmax=100.0, workers="auto", compute_backend="auto"),
+    )
+    assert res_large[0].parameters["compute_runtime"]["actual_backend"] == rt_large["actual_backend"]
+    if _has_live_gpu():
+        assert rt_large["actual_backend"] in {"opencl", "cupy", "torch"}
+        assert rt_large["gpu_ops_executed"] >= 1
+        assert rt_large["actual_gpu_device"] is not None
+    else:
+        assert rt_large["actual_backend"] == "cpu"
+
+
+def test_dynamic_hardware_sizing_zero_cpu_gpu_probe_and_reduce_kernel_parity(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # 1. Dynamic VRAM & worker sizing (no hardcoded 8GB/16GB GPU assumptions)
+    dev_4g = GpuDeviceInfo("opencl", "0:0", 0, 0, "OpenCL", "GPU-4G", "NVIDIA", "gpu", True, False, True, 8, 4096.0, True)
+    dev_8g = GpuDeviceInfo("opencl", "0:0", 0, 0, "OpenCL", "GPU-8G", "NVIDIA", "gpu", True, False, True, 15, 8192.0, True)
+    dev_16g = GpuDeviceInfo("opencl", "0:0", 0, 0, "OpenCL", "GPU-16G", "NVIDIA", "gpu", True, False, True, 36, 16384.0, True)
+    assert resolve_gpu_vram_budget_bytes(dev_4g) < resolve_gpu_vram_budget_bytes(dev_8g) <= resolve_gpu_vram_budget_bytes(dev_16g)
+    assert 1 <= resolve_gpu_worker_limit(dev_4g, 14, shared_context=False) <= resolve_gpu_worker_limit(dev_16g, 14, shared_context=False)
+    assert resolve_workers("auto", physical_cores=16, ram_total_gb=6.0) == 4
+    assert resolve_workers("auto", physical_cores=16, ram_total_gb=64.0) == 14
+    assert resolve_process_pool_workers(14, is_auto=True, avail_phys_gb=9.0, avail_commit_gb=9.0) <= 7
+    assert resolve_process_pool_workers(14, is_auto=True, avail_phys_gb=50.0, avail_commit_gb=50.0) == 14
+    # Explicit worker integer is preserved
+    assert resolve_process_pool_workers(4, is_auto=False, avail_phys_gb=9.0, avail_commit_gb=9.0) == 4
+
+    # 2. 2D cooperative OpenCL reduction kernels match CPU to FP64 machine precision
+    rng = np.random.default_rng(2026)
+    q = np.linspace(0.002, 0.9, 2500, dtype=np.float64)
+    inten = 10.0 * np.exp(-0.5 * ((q - 0.14) / 0.025) ** 2) + 0.1 * (q ** -2.0)
+    r = np.linspace(0.0, 200.0, 200, dtype=np.float64)
+    g_cpu, _ = gpu_cosine_transform(q, inten, r, backend="cpu")
+    g_gpu, _ = gpu_cosine_transform(q, inten, r, backend="gpu", force_gpu=True)
+    np.testing.assert_allclose(g_gpu, g_cpu, rtol=1e-11, atol=1e-12)
+
+    cand_ts = np.column_stack([rng.uniform(15.0, 60.0, 48), rng.uniform(5.0, 30.0, 48), rng.uniform(5.0, 40.0, 48), rng.uniform(0.0, 0.2, 48)])
+    c_cpu = gpu_screen_model_grid("teubner_strey", q, inten, cand_ts, log_residual=True, backend="cpu")
+    c_gpu = gpu_screen_model_grid("teubner_strey", q, inten, cand_ts, log_residual=True, backend="gpu", force_gpu=True)
+    np.testing.assert_allclose(c_gpu, c_cpu, rtol=1e-10, atol=1e-10)
+
+    # 3. CPU backend and below-threshold calls must NEVER invoke detect_compute_capabilities()
+    def _must_not_probe(force_refresh: bool = False):
+        raise AssertionError("GPU capability probe must not run on CPU or below-threshold calls")
+
+    monkeypatch.setattr(compute_mod, "detect_compute_capabilities", _must_not_probe)
+    pol_cpu = resolve_compute_policy(backend="cpu")
+    assert pol_cpu.resolved_backend == "cpu"
+    q_tiny = np.linspace(0.01, 0.2, 50)
+    r_tiny = np.linspace(0.0, 50.0, 20)
+    with track_compute_execution() as tiny_stats:
+        _ = gpu_sinc_kernel(q_tiny, r_tiny, dr=1.0, backend="auto")
+    assert tiny_stats.gpu_ops_executed == 0
+    assert tiny_stats.below_threshold_ops == 1
+
+    # 4. Nested track_compute_execution merges cleanly without double counting
+    with track_compute_execution() as outer:
+        with track_compute_execution() as inner:
+            _ = gpu_sinc_kernel(q_tiny, r_tiny, dr=1.0, backend="cpu")
+        assert inner.cpu_ops_executed == 1
+    assert outer.cpu_ops_executed == 1
+    assert outer.gpu_ops_executed == 0
